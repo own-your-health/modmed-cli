@@ -31,16 +31,12 @@ pub fn run(ctx: &Ctx, cmd: &ConfigCmd) -> Result<(), CliError> {
             Ok(())
         }
         ConfigCmd::Set { key, value } => {
-            let mut cfg: Config = ctx.config()?;
-            cfg.set(key, value)?;
-            ctx.save_config(&cfg)?;
+            ctx.update(|cfg: &mut Config| cfg.set(key, value))?;
             ctx.note(format!("{key} set"));
             Ok(())
         }
         ConfigCmd::Unset { key } => {
-            let mut cfg: Config = ctx.config()?;
-            cfg.unset(key)?;
-            ctx.save_config(&cfg)?;
+            ctx.update(|cfg: &mut Config| cfg.unset(key))?;
             ctx.note(format!("{key} unset"));
             Ok(())
         }

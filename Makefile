@@ -58,10 +58,11 @@ mock:
 # target/smoke.
 SMOKE_DIR := $(CURDIR)/target/smoke
 SMOKE := MODMED_KEYCHAIN_SERVICE=piekstra.modmed.hermetic-tests \
-	XDG_CONFIG_HOME=$(SMOKE_DIR)/config \
+	HOME=$(SMOKE_DIR)/home XDG_CONFIG_HOME=$(SMOKE_DIR)/config \
 	MODMED_CACHE_DIR=$(SMOKE_DIR)/cache \
 	./target/release/$(BIN)
 smoke: release
+	@rm -rf $(SMOKE_DIR)
 	@$(SMOKE) --version >/dev/null
 	@$(SMOKE) info --json >/dev/null
 	@$(SMOKE) completions bash >/dev/null
@@ -70,10 +71,9 @@ smoke: release
 	@$(SMOKE) profiles add smoke >/dev/null
 	@$(SMOKE) auth status --profile smoke --json >/dev/null
 	@$(SMOKE) patients list --profile smoke --json >/dev/null
-	@$(SMOKE) profiles remove smoke --force >/dev/null
 	@for c in "orgs refresh" "orgs list" "orgs search" "profiles list" "profiles add" \
-		"profiles remove" "auth set-credential" "auth login" \
-		"auth status" "auth logout" "patients list" "records export" \
+		"profiles remove" "profiles rename" "profiles leftovers" "auth set-credential" \
+		"auth login" "auth status" "auth logout" "auth key" "auth reset" "patients list" "records export" \
 		"documents list" "documents download" "api" \
 		"config set" "config show"; do \
 		$(SMOKE) $$c --help >/dev/null || exit 1; done

@@ -16,10 +16,9 @@ pub fn run(ctx: &Ctx, args: &ApiArgs) -> Result<(), CliError> {
     if args.path.trim().is_empty() {
         return Err(CliError::Usage("give a path under the FHIR base".into()));
     }
-    let config = ctx.config()?;
-    let profile = ctx.profile(&config)?;
-    let context = ctx.signed_in(&config, &profile, &args.who)?;
-    let live = ctx.live(&profile, &context)?;
+    let (signed_in, context) = ctx.signed_in(&args.who)?;
+    let profile = signed_in.name().clone();
+    let live = ctx.live(&signed_in, &context)?;
     let base = live.fhir_base();
     if absolute(&args.path) && !within(&args.path, &base) {
         return Err(CliError::Usage(format!(

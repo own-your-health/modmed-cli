@@ -17,18 +17,11 @@ fn main() {
 }
 
 fn run(cli: &Cli) -> Result<(), CliError> {
-    if cli.profile.is_some() && !cli.command.uses_profile() {
-        return Err(CliError::Usage(
-            "this command does not run as a profile, so it takes no --profile".into(),
-        )
-        .with_remedy(match &cli.command {
-            Command::Profiles(_) => {
-                "name the profile as the argument: `modmed profiles remove <NAME>`"
-            }
-            _ => "leave out --profile",
-        }));
+    let given = cli.profile.profile.clone();
+    if let Some(command) = cli.command.without_profile() {
+        pk_med_records::refuse_profile(given.as_deref(), BIN, command)?;
     }
-    let ctx = Ctx::for_binary(cli.common.clone(), cli.config.clone(), cli.profile.clone())?;
+    let ctx = Ctx::for_binary(cli.common.clone(), cli.config.clone(), given)?;
     match &cli.command {
         Command::Orgs(cmd) => commands::orgs::run(&ctx, cmd),
         Command::Profiles(cmd) => commands::profiles::run(&ctx, cmd),
@@ -83,7 +76,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     "registration",
                 ],
             )
-            .with_profiles(PROFILES);
+            .with_profiles(PROFILES)
+            .with_build(pk_cli_core::build_info!());
             // Login commands take --profile, so a records store passes one.
             info.capabilities
                 .push(pk_med_records::LOGIN_PROFILES.to_string());

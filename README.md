@@ -74,8 +74,9 @@ medrec --profile <FOLDER> import --from modmed --from-profile adult1 --patient a
 
 `auth login` opens the practice's patient portal sign-in in Chrome, in the
 profile's own Chrome profile, so one account's cookies never sign in
-another. Each practice is its own sign-in. `MODMED_PROFILE` stands in for
-`--profile`; there is no default. `modmed info` and `modmed auth status
+another. Each practice is its own sign-in. Every command that uses a sign-in
+needs `--profile`; there is no default, and no variable or setting picks one.
+The other commands refuse it. `modmed info` and `modmed auth status
 --profile <NAME>` say whether the app's client is stored.
 
 ### What needs a person
@@ -96,13 +97,12 @@ the `modmed auth login` command that signs the patient in again.
 ## Use
 
 ```sh
-export MODMED_PROFILE=adult1                       # or --profile adult1 on each
-modmed patients list                               # who is signed in, where
-modmed records export --ndjson --patient adult1    # records-stream/v1 on stdout
-modmed records export --ndjson --since 2026-01-01  # dated records since then
-modmed documents list                              # the patient's documents (document-list/v1)
-modmed documents download --all -o ~/Downloads/notes
-modmed api GET 'Condition?patient=<id>'            # one read, the raw answer
+modmed patients list --profile adult1                               # who is signed in, where
+modmed records export --profile adult1 --ndjson --patient adult1    # records-stream/v1 on stdout
+modmed records export --profile adult1 --ndjson --since 2026-01-01  # dated records since then
+modmed documents list --profile adult1                              # document-list/v1
+modmed documents download --profile adult1 --all -o ~/Downloads/notes
+modmed api --profile adult1 GET 'Condition?patient=<id>'            # one read, the raw answer
 ```
 
 [medrec](https://github.com/own-your-health/medrec-cli) runs `modmed records
@@ -126,11 +126,13 @@ fails. Every sign-in error ends with the `modmed` command that fixes it.
 |---|---|
 | `modmed orgs refresh [--force]` | download ModMed's directories when the copy is a week old (`--force`: now) |
 | `modmed orgs list [--state ST] [--limit N]`, `modmed orgs search <WORDS>` | the practices (`org-list/v1`); search: every word must match the name, id, subdomain, city, state or NPI |
-| `modmed profiles list\|add <NAME>\|remove <NAME> [--force]` | the profiles, one per patient portal account (`profile-list/v1`) |
+| `modmed profiles list\|add\|rename\|remove\|leftovers` | the profiles, one per patient portal account, and what is kept that no profile has (`profile-list/v1`, `profile-change/v1`, `profile-leftovers/v1`, `profile-leftover-removed/v1`); `remove` takes its sign-ins and its browser profile, and asks first |
 | `modmed auth set-credential [--test] [--overwrite]` | store the app's client id and secret (`--test`: a test server's) |
 | `modmed auth login --profile <NAME> --org <ORG> [--label <WHO>] [--no-browser] [--timeout <MIN>]` | sign a patient in at a practice; waits up to `--timeout` minutes (default 10, at most 60), and fails before Chrome opens when the practice refuses the app (exit 3) |
 | `modmed auth status --profile <NAME>` | what is stored (`auth-status/v1`), per environment and patient |
 | `modmed auth logout --profile <NAME> [--patient <WHO>] [--org <ORG>] [--forget]` | remove sign-ins; `--forget`, once no other profile holds one, also the client credentials and the vault's key |
+| `modmed auth key [--no-dialog] [--wait <SECONDS>]` | asks the keychain for the vault's key and says what it did (`auth-key/v1`); run it first after an install, at the screen |
+| `modmed auth reset [--force]` | removes every sign-in, the client credentials and the vault's key, for every `--config`; asks first (`auth-reset/v1`, with a `remedy` naming the sign-ins to make again) |
 | `modmed patients list --profile <NAME> [--status] [--org <ORG>]` | the profile's patients (`patient-list/v1`) |
 | `modmed records export --profile <NAME> --ndjson\|-o <DIR> [--since <DATE>]` | the patient's records as `records-stream/v1`; `-o` for test servers only |
 | `modmed documents list\|download --profile <NAME>` | the patient's documents (`documents/v1`) |
@@ -140,8 +142,22 @@ fails. Every sign-in error ends with the `modmed` command that fixes it.
 | `modmed self-update`, `modmed completions <SHELL>`, `modmed info` | the family's standard commands |
 
 Every command takes `--json`, except `records export --ndjson`, whose output
-is already the NDJSON stream. Exit codes: 0 ok, 2 usage, 3 auth, 4 not
-found, 5 upstream, 6 confirmation required.
+is already the NDJSON stream.
+
+| Exit code | When |
+|---|---|
+| 0 | ok |
+| 1 | other errors. From the keychain, for every command but `auth key`: the vault's key is lost (`modmed auth reset`), or it was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
+| 2 | usage, or no client stored (`no_client`) |
+| 3 | no sign-in is stored, the practice ended or refused it, it was removed while the command ran, or what is stored does not read. `error.remedy` has the command. Also `auth key` when it was not given the vault's key: a denied dialog, `--no-dialog` when one is needed, or `--wait` ran out (`error.reason` is `key_not_read`; nothing is lost) |
+| 4 | not found |
+| 5 | the practice or the network failed, partway through an export or `documents download --all` too; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another modmed held the lock on the stored sign-ins for too long |
+| 6 | a command that asks first (`auth reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without `--force` |
+
+A key that was not given is exit 1 from every command but `auth key`, and exit 3
+from `auth key` (cli-common's `auth key` contract, DESIGN.md §1.4). A script that
+must tell "allow the keychain's dialog" from "sign in again" reads `error.reason`:
+`key_not_read` is the dialog, whatever the exit code.
 
 With `--json`, an error's `reason` names a cause a caller may answer
 differently. The ones modmed sets itself:
@@ -157,6 +173,50 @@ differently. The ones modmed sets itself:
 `no_client` means nothing is stored; the four exit 3 reasons mean a client is
 stored and the practice refused it. [docs/api.md](docs/api.md#what-the-sign-in-refuses-before-any-page)
 has ModMed's answers behind them.
+
+## Profiles
+
+What modmed keeps for a profile is its sign-ins, the vault entries `<storage
+name>/<organization>/<patient>`, and its Chrome profile. The client credentials
+are every profile's (`_client/<registration>`).
+
+A storage name is a profile's own and never changes: the name the profile was
+added with, or for one added since `profiles rename` came, that name and 16
+random hex digits (`storage_name` in the config). So a rename keeps the
+sign-ins, and a profile removed and added again, or a config made anew, starts
+signed out. `profiles leftovers` lists what is kept that no profile in this
+config has, and `--remove <STORAGE_NAME>` deletes one after asking.
+
+`medrec refresh` finds a source's login by the profile's name. After a rename,
+bind the source again: `medrec --profile <FOLDER> refresh add --source <ID>
+--provider-profile <NEW NAME>`.
+
+### Upgrading to v0.4.0
+
+Nothing to do for sign-ins or the client credentials. Scripts change where they
+relied on one of these:
+
+- `MODMED_PROFILE` is not read. Pass `--profile`.
+- `profiles add` and `profiles remove` print `profile-change/v1` (they printed
+  `profile-add/v1` and `profile-remove/v1`). Adding a configured profile is exit
+  2 (it was 0).
+- `auth status` and `patients list --status` return the keychain's error, exit
+  1 or 5, when the vault's key was not given, is lost or is out of reach. They
+  were exit 0, each sign-in with an `error`. A damaged sign-in, or one a newer
+  modmed stored, is still its own row's `error`.
+- `records export` ends incomplete and `documents download --all` stops, both
+  with exit 5, when the token cannot be renewed partway for another reason than
+  a refusal (a server error, no connection). They skipped what was left and were
+  exit 0.
+- A keychain out of reach is exit 5, `keychain_unreachable`; a lost vault key
+  is `vault_key_unusable`.
+- `modmed --version` adds the commit and the build time after the number;
+  `modmed -V` prints the number alone.
+
+Going back to v0.3.1 works until a profile is added or renamed. After that
+v0.3.1 refuses the config (exit 1, "was written by a newer version") and changes
+nothing. Before going back, remove each profile added since and rename each
+renamed one back, with this release.
 
 ## Build
 

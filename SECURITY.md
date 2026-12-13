@@ -26,6 +26,15 @@ or stolen, or of any unauthorized use of the API.
   `fhir.ema-api.com` and `sso.ema.md`, checked on the parsed host before
   each sign-in and renewal; the `test` organization goes only to a server
   on this machine, with a client of its own.
+- Every command that uses a sign-in names its profile, with no default, and
+  each profile signs in in its own Chrome profile.
+- A keychain dialog that is denied, or a keychain out of reach, stops `auth
+  login` before its window opens, with nothing changed. `auth logout` and
+  `profiles remove` delete by name and need no key; with the keychain out of
+  reach or Chrome open on the profile, `profiles remove` changes nothing. `auth
+  reset` removes every sign-in, the client credentials and the vault's key, for
+  every `--config`. A command still running with a sign-in that was removed
+  stops at its next request. No practice is told of a removal.
 - modmed reads; it never writes to ModMed.
 - The test suite and `make verify` never read the real Keychain or reach
   ModMed (`MODMED_KEYCHAIN_SERVICE` points them at an empty service, and

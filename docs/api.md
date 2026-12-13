@@ -279,6 +279,10 @@ Traps:
 - A 401 on a FHIR read renews the token once (the family's refresh lock),
   then retries; a second refusal stops the export with exit 3 and `modmed
   auth login`'s command as the remedy.
+- A token that cannot be renewed partway (the token endpoint answers a 5xx or
+  nothing) ends the export, or `documents download --all`, after that one try,
+  with exit 5; so does a sign-in removed meanwhile, at the next request, with
+  exit 3.
 - A 400 is `Upstream` with `Reason::BadRequest` (pk-med-fhir); `modmed`
   splits a search on it only for the types US Core lets a server require a
   parameter for.

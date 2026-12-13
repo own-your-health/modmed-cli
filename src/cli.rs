@@ -2,6 +2,8 @@
 
 use clap::{Args, Parser, Subcommand};
 use clap_complete::Shell;
+use pk_cli_config::profile::command::ProfilesWithoutAdopt;
+use pk_cli_config::profile::{FlagHelp, ProfileFlag};
 use pk_cli_core::CommonArgs;
 use pk_cli_secrets::SecretSourceArgs;
 use pk_cli_selfupdate::SelfUpdateArgs;
@@ -9,8 +11,19 @@ use pk_cli_selfupdate::SelfUpdateArgs;
 /// Pull your own health records from a ModMed practice (EMA, gGastro and
 /// ModMed's other EHRs) through ModMed's Certified FHIR API. Unofficial;
 /// not affiliated with or endorsed by ModMed (Modernizing Medicine, Inc.).
+/// What `--profile`'s help says.
+pub struct Help;
+
+impl FlagHelp for Help {
+    const ABOUT: &'static str =
+        "The login to use, one per patient portal account. Every command that uses a sign-in \
+         (auth login, auth status, auth logout, patients, records, documents, api) requires it; \
+         the others refuse it. There is no default.";
+    const SIGN_IN: &'static str = "auth login --profile <NAME> --org <ORG> --label <WHO>";
+}
+
 #[derive(Parser, Debug)]
-#[command(name = "modmed", version, about, long_about = None)]
+#[command(name = "modmed", version, long_version = pk_cli_core::version!(), about, long_about = None)]
 pub struct Cli {
     #[command(flatten)]
     pub common: CommonArgs,
@@ -19,13 +32,8 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH", env = "MODMED_CONFIG")]
     pub config: Option<std::path::PathBuf>,
 
-    /// The login to use: one patient portal account, added with `modmed
-    /// profiles add`. Required by `auth login|status|logout`, `patients`,
-    /// `records`, `documents` and `api`, and refused by every other command
-    /// (`profiles remove` takes the name as its argument); `MODMED_PROFILE`
-    /// when not given. There is no default.
-    #[arg(long, global = true, value_name = "NAME")]
-    pub profile: Option<String>,
+    #[command(flatten)]
+    pub profile: ProfileFlag<Help>,
 
     #[command(subcommand)]
     pub command: Command,
@@ -77,22 +85,25 @@ pub enum Command {
 }
 
 impl Command {
-    /// Whether the command runs as a profile, so `--profile` means
-    /// something to it.
-    pub fn uses_profile(&self) -> bool {
+    /// The command's name, when it does not run as a profile and refuses
+    /// `--profile`.
+    pub fn without_profile(&self) -> Option<&'static str> {
         match self {
-            Command::Auth(cmd) => !matches!(cmd, AuthCmd::SetCredential(_)),
-            Command::Patients(_)
+            Command::Auth(AuthCmd::SetCredential(_)) => Some("auth set-credential"),
+            Command::Auth(AuthCmd::Key(_)) => Some("auth key"),
+            Command::Auth(AuthCmd::Reset { .. }) => Some("auth reset"),
+            Command::Auth(_)
+            | Command::Patients(_)
             | Command::Records(_)
             | Command::Documents(_)
-            | Command::Api(_) => true,
-            Command::Orgs(_)
-            | Command::Profiles(_)
-            | Command::Config(_)
-            | Command::Registration { .. }
-            | Command::SelfUpdate(_)
-            | Command::Completions { .. }
-            | Command::Info => false,
+            | Command::Api(_) => None,
+            Command::Orgs(_) => Some("orgs"),
+            Command::Profiles(_) => Some("profiles"),
+            Command::Config(_) => Some("config"),
+            Command::Registration { .. } => Some("registration"),
+            Command::SelfUpdate(_) => Some("self-update"),
+            Command::Completions { .. } => Some("completions"),
+            Command::Info => Some("info"),
         }
     }
 }
@@ -131,23 +142,8 @@ pub struct OrgListArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum ProfilesCmd {
-    /// The configured profiles (profile-list/v1).
-    #[command(visible_alias = "ls")]
-    List,
-    /// Add a profile: one patient portal account (`adult1`). Then `modmed
-    /// auth login --profile <NAME> --org <ORG>` signs its patients in.
-    Add {
-        /// 1 to 32 lowercase letters, digits, `-` or `_`.
-        name: String,
-    },
-    /// Remove a profile with its sign-ins and its browser profile. Asks
-    /// first; --force to run without asking.
-    Remove {
-        name: String,
-        /// Remove without asking.
-        #[arg(long)]
-        force: bool,
-    },
+    #[command(flatten)]
+    Shared(ProfilesWithoutAdopt),
 }
 
 #[derive(Subcommand, Debug)]
@@ -170,6 +166,20 @@ pub enum AuthCmd {
     /// sign-in, also what every profile shares: the client credentials and
     /// the vault's key.
     Logout(LogoutArgs),
+    /// Read the vault's key from the Keychain past every cache and say whether
+    /// macOS had to ask (auth-key/v1). The first command to run after an
+    /// install, with someone at the screen.
+    Key(pk_cli_auth::key::KeyArgs),
+    /// Remove every stored sign-in, the client credentials and the vault's key
+    /// from the Keychain (auth-reset/v1): the way out when the key is lost.
+    /// Every --config shares the one vault, so the sign-ins of the others go
+    /// too. No practice is told. Asks first; without a terminal it needs
+    /// --force (exit 6).
+    Reset {
+        /// Do not ask first.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Args, Debug)]

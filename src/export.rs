@@ -183,6 +183,18 @@ fn stops(err: &CliError) -> bool {
         || (err.exit_code() == 3 && err.reason() != Some(Reason::Forbidden))
 }
 
+/// An error of one item, to record as a skip; as the error, one that ends the
+/// export: `stops`, or a token that could not be renewed, whatever the reason
+/// (`FhirClient::skippable`), which would be the error of all that is left.
+fn skippable<T: Transport>(fhir: &FhirClient<T>, e: CliError) -> Result<CliError, CliError> {
+    let e = fhir.skippable(e)?;
+    if stops(&e) {
+        Err(e)
+    } else {
+        Ok(e)
+    }
+}
+
 fn skip_code(err: &CliError) -> &'static str {
     match err.exit_code() {
         3 => skip::FORBIDDEN,
@@ -241,8 +253,10 @@ pub fn run<T: Transport, W: Write>(
             w.resource(&r)?;
             references(&r, &base, &mut pull.wanted);
         }
-        Err(e) if stops(&e) => return Err(e),
-        Err(e) => w.skip(Skip::resource("Patient", "", skip_code(&e), e.message())),
+        Err(e) => {
+            let e = skippable(fhir, e)?;
+            w.skip(Skip::resource("Patient", "", skip_code(&e), e.message()))
+        }
     }
 
     for search in SEARCHES {
@@ -308,13 +322,15 @@ pub fn run<T: Transport, W: Write>(
                     read += 1;
                 }
             }
-            Err(e) if stops(&e) => return Err(e),
-            Err(e) => w.skip(Skip::resource(
-                resource_type.as_str(),
-                id.as_str(),
-                skip_code(&e),
-                e.message(),
-            )),
+            Err(e) => {
+                let e = skippable(fhir, e)?;
+                w.skip(Skip::resource(
+                    resource_type.as_str(),
+                    id.as_str(),
+                    skip_code(&e),
+                    e.message(),
+                ))
+            }
         }
     }
     note(format!("referenced resources: {read}"));
@@ -335,8 +351,7 @@ fn one_search<T: Transport, W: Write>(
     let base = fhir.base().to_string();
     let found = match block_on(fhir.search(resource_type, params)) {
         Ok(found) => found,
-        Err(e) if stops(&e) => return Err(e),
-        Err(e) => return Ok(Some(e)),
+        Err(e) => return Ok(Some(skippable(fhir, e)?)),
     };
     note(format!(
         "{}: {} over {} page(s)",
@@ -482,13 +497,15 @@ fn binaries<T: Transport, W: Write>(
                 };
                 w.resource(&b)?;
             }
-            Err(e) if stops(&e) => return Err(e),
-            Err(e) => w.skip(Skip::resource(
-                "Binary",
-                id.as_str(),
-                skip_code(&e),
-                e.message(),
-            )),
+            Err(e) => {
+                let e = skippable(fhir, e)?;
+                w.skip(Skip::resource(
+                    "Binary",
+                    id.as_str(),
+                    skip_code(&e),
+                    e.message(),
+                ))
+            }
         }
     }
     Ok(())

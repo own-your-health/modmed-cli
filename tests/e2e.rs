@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use pk_cli_auth::refresh_lock::RefreshLock;
 use pk_cli_auth::vault::{MemoryKeys, Vault};
-use pk_cli_config::profile::ProfileName;
+use pk_cli_config::profile::{ProfileName, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_med_fhir::test_util::{http_get, Fault, MockServer, CLIENT_ID, CLIENT_SECRET, PATIENT_ID};
 use pk_med_records::{Item, RecordsReader};
@@ -33,8 +33,8 @@ use modmed::modmed::Environment;
 /// deliver the redirect to modmed's loopback listener, on another thread.
 /// It opens for the profile the command runs as.
 fn window() -> modmed::commands::OpenWindow {
-    Box::new(|profile: &ProfileName, url: &str| {
-        assert_eq!(profile.as_str(), "adult1");
+    Box::new(|profile: &StoredProfile, url: &str| {
+        assert_eq!(profile.name().as_str(), "adult1");
         let url = url.to_string();
         std::thread::spawn(move || {
             let answer = http_get(&url).expect("the mock answers the authorization");
@@ -60,8 +60,9 @@ fn save(ctx: &Ctx, settings: &ProfileSettings) {
 }
 
 /// The vault entry of a sign-in's account in `adult1`.
-fn entry(account: &str) -> String {
-    format!("adult1/{}", account.strip_prefix("smart/").unwrap())
+fn entry(ctx: &Ctx, account: &str) -> String {
+    let p = ctx.stored(&adult1()).unwrap();
+    ctx.sessions(&p).entry_name(account).unwrap()
 }
 
 const ACCOUNT: &str = "smart/test/pat-0001";
@@ -81,13 +82,16 @@ fn ctx(dir: &Path, mock: &MockServer) -> Ctx {
             quiet: true,
             ..Default::default()
         },
-        store,
+        store: Arc::new(store),
         profile: Some("adult1".into()),
         vault: Arc::new(Vault::new(MemoryKeys::new(), dir.join("vault"))),
         lock: RefreshLock::at(dir.join("refresh.lock")),
         cache: dir.join("cache"),
         window: window(),
-        forget_browser: Box::new(|_| Ok(false)),
+        browser_profiles: commands::BrowserProfiles {
+            forget: Box::new(|_| Ok(false)),
+            kept: Box::new(|| Ok(Vec::new())),
+        },
         any_port: true,
     };
     credentials::store_client(
@@ -175,7 +179,7 @@ fn sign_in_then_export_everything_the_patient_has() {
     // The session is the profile's vault entry beside the shared client.
     assert_eq!(
         ctx.vault.names().unwrap(),
-        ["_client/test".to_string(), entry(ACCOUNT)]
+        ["_client/test".to_string(), entry(&ctx, ACCOUNT)]
     );
 
     // Discovery read the SMART configuration at the base, and the token
@@ -405,7 +409,10 @@ fn a_missing_sign_in_names_modmeds_command_once() {
     let mock = MockServer::start();
     let ctx = ctx(dir.path(), &mock);
     login(&ctx, "adult1");
-    assert!(ctx.sessions(&adult1()).delete(ACCOUNT).unwrap());
+    assert!(ctx
+        .sessions(&ctx.stored(&adult1()).unwrap())
+        .delete(ACCOUNT)
+        .unwrap());
     let err = commands::records::export(&ctx, &export_args(None, None)).unwrap_err();
     assert_eq!(err.exit_code(), 3, "{err}");
     assert!(!err.message().contains("auth login"), "{err}");
@@ -421,12 +428,12 @@ fn a_sign_in_a_newer_modmed_stored_says_to_update() {
     let mock = MockServer::start();
     let ctx = ctx(dir.path(), &mock);
     login(&ctx, "adult1");
-    let stored = ctx.vault.get(&entry(ACCOUNT)).unwrap().unwrap();
+    let stored = ctx.vault.get(&entry(&ctx, ACCOUNT)).unwrap().unwrap();
     let mut session: serde_json::Value = serde_json::from_str(stored.expose()).unwrap();
     session["format"] = (pk_med_smart::SESSION_FORMAT + 1).into();
     ctx.vault
         .put(
-            &entry(ACCOUNT),
+            &entry(&ctx, ACCOUNT),
             &pk_cli_secrets::Secret::new(session.to_string().as_str()),
         )
         .unwrap();
@@ -489,7 +496,11 @@ fn refused_with(status: u16, page: &str) -> pk_cli_core::CliError {
     assert_eq!(count_of(&mock, "/authorize"), 1);
     assert_eq!(count_of(&mock, "/token"), 0);
     assert!(settings(&ctx).grants.is_empty());
-    assert!(ctx.sessions(&adult1()).accounts().unwrap().is_empty());
+    assert!(ctx
+        .sessions(&ctx.stored(&adult1()).unwrap())
+        .accounts()
+        .unwrap()
+        .is_empty());
     let json = err.to_json().to_string();
     assert!(!json.contains(CLIENT_ID), "{json}");
     assert!(!json.contains(CLIENT_SECRET), "{json}");
@@ -581,7 +592,11 @@ fn a_declined_consent_stores_nothing() {
         Some("run `modmed auth login --profile adult1 --org test --timeout 1` again")
     );
     assert!(settings(&ctx).grants.is_empty());
-    assert!(ctx.sessions(&adult1()).accounts().unwrap().is_empty());
+    assert!(ctx
+        .sessions(&ctx.stored(&adult1()).unwrap())
+        .accounts()
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -618,7 +633,7 @@ fn a_second_patient_needs_patient_and_logout_removes_one() {
     let left = settings(&ctx).grants;
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].label.as_deref(), Some("child1"));
-    assert!(ctx.vault.get(&entry(ACCOUNT)).unwrap().is_none());
+    assert!(ctx.vault.get(&entry(&ctx, ACCOUNT)).unwrap().is_none());
 }
 
 #[test]
@@ -694,7 +709,7 @@ fn a_stored_sign_in_pointing_elsewhere_is_refused_before_any_renewal() {
     let mock = MockServer::start();
     let ctx = ctx(dir.path(), &mock);
     login(&ctx, "adult1");
-    let sessions = ctx.sessions(&adult1());
+    let sessions = ctx.sessions(&ctx.stored(&adult1()).unwrap());
     let mut session = sessions.load(ACCOUNT).unwrap().unwrap();
     session.token_endpoint = "https://mock.example:8080/token".into();
     session.tokens.expires_at = Some(1);
@@ -734,7 +749,7 @@ fn a_sign_in_through_a_forwarding_page_reaches_the_listener_and_names_the_page()
     ctx.save_config(&config).unwrap();
     // The browser lands on the page, which passes the query on to the
     // listener unchanged (site/callback.html).
-    ctx.window = Box::new(move |_: &ProfileName, url: &str| {
+    ctx.window = Box::new(move |_: &StoredProfile, url: &str| {
         let url = url.to_string();
         std::thread::spawn(move || {
             let answer = http_get(&url).expect("the mock answers the authorization");
@@ -851,7 +866,7 @@ fn one_unreadable_sign_in_does_not_hide_the_others() {
     other.label = Some("child1".into());
     ctx.vault
         .put(
-            &entry(&other.account()),
+            &entry(&ctx, &other.account()),
             &pk_cli_secrets::Secret::new("{not json"),
         )
         .unwrap();
@@ -927,7 +942,7 @@ fn a_sign_in_finishes_when_chrome_does_not_open_and_the_address_is_opened_by_han
     // The window fails; the patient opens the printed address themselves,
     // which the follower stands in for, and modmed is still listening.
     let opened = window();
-    ctx.window = Box::new(move |profile: &ProfileName, url: &str| {
+    ctx.window = Box::new(move |profile: &StoredProfile, url: &str| {
         opened(profile, url)?;
         Err(pk_cli_core::CliError::Other(
             "Chrome is not installed".into(),
@@ -971,7 +986,7 @@ fn a_refused_renewal_stops_the_export_and_keeps_the_last_complete_one() {
 
     // The refusal is recorded, so the next use renews before it sends the
     // refused token again.
-    let item = ctx.vault.get(&entry(ACCOUNT)).unwrap().unwrap();
+    let item = ctx.vault.get(&entry(&ctx, ACCOUNT)).unwrap().unwrap();
     let session = pk_med_smart::decode_session(item.expose()).unwrap();
     assert!(session.refused_at.is_some());
 }
@@ -1061,4 +1076,173 @@ fn a_document_whose_bytes_are_not_what_its_type_says_is_skipped() {
     )
     .unwrap();
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+}
+
+/// The token ends partway and nothing renews it (the token endpoint answers 503):
+/// the export stops after that one try, with exit 5, rather than skip the rest.
+#[test]
+fn a_renewal_that_fails_ends_the_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start();
+    let ctx = ctx(dir.path(), &mock);
+    login(&ctx, "adult1");
+    let tokens = |m: &MockServer| m.requests().iter().filter(|r| r.path() == "/token").count();
+    let asked = tokens(&mock);
+    mock.fail(Fault::unauthorized("/fhir/").times(50));
+    mock.fail(Fault::new("POST", "/token", 503, "").times(50));
+    let failed = commands::records::export(&ctx, &export_args(Some(&dir.path().join("out")), None))
+        .unwrap()
+        .expect("the export ends");
+    assert_eq!(failed.exit_code(), 5, "{failed}");
+    assert_eq!(tokens(&mock), asked + 1, "the token endpoint is asked once");
+    let reads = mock
+        .requests()
+        .iter()
+        .filter(|r| r.path().starts_with("/fhir/"))
+        .map(|r| r.path().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reads.last().map(String::as_str),
+        Some(format!("/fhir/Patient/{PATIENT_ID}").as_str())
+    );
+    assert_eq!(
+        reads
+            .iter()
+            .filter(|p| !p.contains("metadata") && !p.contains("smart-configuration"))
+            .count(),
+        2,
+        "{reads:?}"
+    );
+}
+
+/// `auth logout` in another terminal: a run stops at its next request, though its
+/// token is in date, and reads no keychain item to see it.
+#[test]
+fn a_sign_in_removed_meanwhile_ends_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start();
+    let ctx = ctx(dir.path(), &mock);
+    login(&ctx, "adult1");
+    let p = ctx.stored(&adult1()).unwrap();
+    let c = settings(&ctx).grants.remove(0);
+    let live = ctx.live(&p, &c).unwrap();
+    live.bearer(None).unwrap();
+    assert!(ctx.sessions(&p).delete(&c.account()).unwrap());
+    let sent = mock.requests().len();
+    let e = live.bearer(None).unwrap_err();
+    assert_eq!(
+        (e.exit_code(), e.reason()),
+        (3, Some(pk_cli_core::Reason::NoCredential))
+    );
+    assert_eq!(mock.requests().len(), sent);
+}
+
+/// A context over the config, vault and key v0.3.1 wrote
+/// (`fixtures/written-by-v0.3.1.json`), with `keys` as the keychain.
+fn upgraded(dir: &Path, mock: &MockServer, keys: &Arc<MemoryKeys>) -> Ctx {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use pk_cli_auth::vault::KeyStore;
+    let old: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/written-by-v0.3.1.json")).unwrap();
+    let mut ctx = ctx(dir, mock);
+    std::fs::write(dir.join("config.json"), old["config"].to_string()).unwrap();
+    let _ = std::fs::remove_dir_all(dir.join("vault"));
+    std::fs::create_dir_all(dir.join("vault")).unwrap();
+    for (file, sealed) in old["vault"].as_object().unwrap() {
+        let bytes = STANDARD.decode(sealed.as_str().unwrap()).unwrap();
+        std::fs::write(dir.join("vault").join(file), bytes).unwrap();
+    }
+    let key = pk_cli_secrets::Secret::new(old["vault_key"].as_str().unwrap());
+    keys.set("vault-key", &key).unwrap();
+    ctx.vault = Arc::new(Vault::new(keys.clone(), dir.join("vault")));
+    ctx
+}
+
+fn files(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut all: Vec<_> = std::fs::read_dir(dir.join("vault"))
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .filter(|f| f.extension().is_some_and(|e| e == "pkv"))
+        .collect();
+    all.sort();
+    all.into_iter()
+        .map(|f| (f.clone(), std::fs::read(f).unwrap()))
+        .collect()
+}
+
+/// What v0.3.1 stored reads with no new sign-in and no new vault key, and a
+/// rename moves nothing. A keychain that does not give the key is the error of
+/// `auth status` and `patients list --status`: nobody shows as signed out.
+#[test]
+fn what_v0_3_1_stored_reads_without_a_new_sign_in() {
+    use pk_cli_auth::vault::Refusal;
+    use pk_cli_config::profile::command::ProfilesWithoutAdopt;
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start();
+    let keys = Arc::new(MemoryKeys::new());
+    let mut ctx = upgraded(dir.path(), &mock, &keys);
+    let before = files(dir.path());
+    assert_eq!(before.len(), 3);
+    let usable = |ctx: &Ctx| {
+        let (_, v) = commands::auth::status_of(ctx).unwrap();
+        v["patients"][0]["usable"].clone()
+    };
+    assert_eq!(usable(&ctx), true);
+    assert!(credentials::read_client(&ctx.vault, Environment::Test)
+        .unwrap()
+        .is_some());
+    let rename = ProfilesWithoutAdopt::Rename {
+        from: "adult1".into(),
+        to: "home".into(),
+    };
+    commands::profiles::run(&ctx, &modmed::cli::ProfilesCmd::Shared(rename)).unwrap();
+    ctx.profile = Some("home".into());
+    assert_eq!(usable(&ctx), true);
+    assert_eq!(files(dir.path()), before);
+    assert_eq!(keys.writes(), 1, "the key stays the one that was there");
+
+    keys.refuse(Refusal::Denied);
+    ctx.vault = Arc::new(Vault::new(keys.clone(), dir.path().join("vault")));
+    let e = commands::auth::status_of(&ctx).unwrap_err();
+    assert_eq!(
+        (e.exit_code(), e.reason()),
+        (1, Some(pk_cli_core::Reason::KeyNotRead))
+    );
+    let e = commands::patients::list(&ctx, true, None).unwrap_err();
+    assert_eq!(e.exit_code(), 1, "{e}");
+    assert_eq!(files(dir.path()), before);
+}
+
+/// The token ends partway through `documents download --all` and the token
+/// endpoint answers 503: the batch stops there, with exit 5, rather than skip
+/// every file left.
+#[test]
+fn a_download_that_cannot_renew_its_token_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start();
+    let ctx = ctx(dir.path(), &mock);
+    login(&ctx, "adult1");
+    let tokens = |m: &MockServer| m.requests().iter().filter(|r| r.path() == "/token").count();
+    let asked = tokens(&mock);
+    mock.fail(Fault::unauthorized("/fhir/Binary").times(50));
+    mock.fail(Fault::new("POST", "/token", 503, "").times(50));
+    let e = commands::documents::run(
+        &ctx,
+        &DocumentsCmd::Download {
+            id: None,
+            all: true,
+            output: dir.path().join("docs"),
+            who: PatientArgs::default(),
+            range: Default::default(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.exit_code(), 5, "{e}");
+    assert_eq!(tokens(&mock), asked + 1, "the token endpoint is asked once");
+    let binaries = mock
+        .requests()
+        .iter()
+        .filter(|r| r.path().starts_with("/fhir/Binary"))
+        .count();
+    assert_eq!(binaries, 1, "only the file that got the 401");
 }
