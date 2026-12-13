@@ -78,7 +78,9 @@ pub fn read_client(
     vault: &Vault,
     environment: Environment,
 ) -> Result<Option<ClientCredentials>, CliError> {
-    vault.get_json(&client_entry(environment))
+    vault
+        .get_json(&client_entry(environment))
+        .map_err(crate::commands::lost_key)
 }
 
 pub fn store_client(

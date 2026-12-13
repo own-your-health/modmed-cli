@@ -1,15 +1,19 @@
-//! `modmed auth set-credential|login|status|logout`.
+//! `modmed auth set-credential|login|status|logout|key|reset`.
 
 use std::io::IsTerminal;
 use std::time::Duration;
 
 use pk_cli_auth::oauth::OAuthClient;
+use pk_cli_auth::profile::{browser_signin, store_signin};
 use pk_cli_auth::{AuthLogin, AuthMethod, AuthStatus};
+use pk_cli_config::profile::StoredProfile;
 use pk_cli_core::transport::{HttpRequest, Transport};
 use pk_cli_core::{block_on, output, CliError, Reason};
 use pk_cli_secrets::Secret;
 use pk_med_fhir::FhirClient;
-use pk_med_smart::{begin, discover, LaunchRequest, SessionStore, SmartApp, SmartSession};
+use pk_med_smart::{
+    begin, discover, LaunchRequest, ProfileSessions, SessionStore, SmartApp, SmartSession,
+};
 use serde_json::{json, Value};
 
 use super::{rfc3339, transport, Ctx, BIN};
@@ -27,7 +31,71 @@ pub fn run(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
         AuthCmd::Login(args) => login(ctx, args),
         AuthCmd::Status => status(ctx),
         AuthCmd::Logout(args) => logout(ctx, args),
+        // `main` runs it: its exit code is its report's.
+        AuthCmd::Key(_) => unreachable!("main runs auth key"),
+        AuthCmd::Reset { force } => reset(ctx, *force),
     }
+}
+
+/// `auth key`: a lost key names `auth reset`, as every other read of the vault
+/// does. Its report is printed here, and its exit code returned for `main` to
+/// end with: an error returned as well would print a second document.
+pub fn key(ctx: &Ctx, args: &pk_cli_auth::key::KeyArgs) -> Result<i32, CliError> {
+    let check = ctx.vault.check_key(args)?.map_failure(super::lost_key);
+    Ok(check.emit(ctx.json()))
+}
+
+/// What `auth reset` asks: every --config shares the vault.
+pub fn reset_question() -> String {
+    format!(
+        "Remove every sign-in and client credential in {BIN}'s vault, and the vault's key? Every \
+         --config shares the vault. No practice is told. You store the client and sign each \
+         patient in again yourself after"
+    )
+}
+
+/// `auth reset`: every entry in the vault and the vault's key, whichever
+/// `--config` they are of. For a vault key that is lost; the profiles and the
+/// patients they list stay. Asks on a terminal and needs `--force` otherwise
+/// (exit 6), decided before the vault is opened.
+fn reset(ctx: &Ctx, force: bool) -> Result<(), CliError> {
+    let what = "remove every --config's sign-ins, the client credentials and the vault's key";
+    pk_cli_core::confirm::require_confirmable(force, ctx.common.interactive(), what)?;
+    if !force {
+        pk_cli_core::confirm::confirm(force, &reset_question())?;
+    }
+    let removed = ctx.lock.forget(|| ctx.vault.clear())?;
+    // The profiles of this config that listed patients: each signs in again,
+    // after the client is stored again.
+    let again: Vec<String> = match ctx.configured() {
+        Ok(profiles) => profiles
+            .names()
+            .filter(|n| {
+                profiles
+                    .settings::<crate::config::ProfileSettings>(n)
+                    .is_ok_and(|s| !s.grants.is_empty())
+            })
+            .map(|n| format!("`{BIN} auth login --profile {n} --org <ORG>`"))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    let mut v = json!({ "sessions_removed": removed });
+    v["remedy"] = if again.is_empty() {
+        format!("store the client again: `{BIN} auth set-credential`").into()
+    } else {
+        format!(
+            "store the client again with `{BIN} auth set-credential`, then sign in again: {}",
+            again.join(", ")
+        )
+        .into()
+    };
+    output::emit(ctx.json(), "auth-reset", v, |v| {
+        println!("Removed {removed} stored secret(s) and the vault's key.");
+        if let Some(r) = v["remedy"].as_str() {
+            println!("{}{}", r[..1].to_uppercase(), &r[1..]);
+        }
+    });
+    Ok(())
 }
 
 fn set_credential(ctx: &Ctx, args: &SetCredentialArgs) -> Result<(), CliError> {
@@ -177,7 +245,8 @@ fn login(ctx: &Ctx, args: &LoginArgs) -> Result<(), CliError> {
         );
     }
     let config = ctx.config()?;
-    let profile = ctx.profile(&config)?;
+    let (signing_in, settings) = ctx.profile()?;
+    let profile = signing_in.name().clone();
     let org = ctx.resolve_org(&config, &args.org)?;
     let environment = Environment::of_org(&org.id);
     modmed::require(environment, Address::Fhir, &org.fhir_base)?;
@@ -194,7 +263,15 @@ fn login(ctx: &Ctx, args: &LoginArgs) -> Result<(), CliError> {
     // be ModMed's, or for the test organization this machine's.
     modmed::require(environment, Address::Auth, &smart.authorization_endpoint)?;
     modmed::require(environment, Address::Auth, &smart.token_endpoint)?;
+    // Before anyone signs in for a session that could not be stored: the lock,
+    // the profile, the vault's key, and an entry a newer modmed stored, which
+    // this one must not replace.
     ctx.lock.before_signin()?;
+    let sessions = ctx.sessions(&signing_in);
+    sessions.before_signin()?;
+    for c in settings.grants.iter().filter(|c| c.organization == org.id) {
+        sessions.held(&c.account()).map_err(super::lost_key)?;
+    }
     let mut app = SmartApp::new(
         BIN,
         client_auth(&client),
@@ -222,85 +299,89 @@ fn login(ctx: &Ctx, args: &LoginArgs) -> Result<(), CliError> {
     if let Some(e) = refused(pending.url(), &org, &config, &client, &again) {
         return Err(e);
     }
-    // Chrome in the profile's own browser profile, so one portal account's
-    // cookies never sign in another. The authorize step is the practice's
-    // own sign-in, so no page opens before it.
-    let window = if args.no_browser {
-        None
-    } else {
-        match (ctx.window)(&profile, pending.url()) {
-            Ok(window) => Some(window),
-            Err(e) => {
-                eprintln!("error: Chrome did not open: {e}");
-                eprintln!(
-                    "warning: any other browser shares its cookies across modmed's profiles: sign \
-                     out of the practice's patient portal there first, or it may sign in another \
-                     profile's account"
-                );
-                None
+    let sign_in = || -> Result<(SmartSession, Context), CliError> {
+        // Chrome in the profile's own browser profile, so one portal account's
+        // cookies never sign in another. The authorize step is the practice's
+        // own sign-in, so no page opens before it.
+        let window = if args.no_browser {
+            None
+        } else {
+            match (ctx.window)(&signing_in, pending.url()) {
+                Ok(window) => Some(window),
+                Err(e) => {
+                    eprintln!("error: Chrome did not open: {e}");
+                    eprintln!(
+                        "warning: any other browser shares its cookies across modmed's profiles: sign \
+                         out of the practice's patient portal there first, or it may sign in another \
+                         profile's account"
+                    );
+                    None
+                }
             }
-        }
-    };
-    if window.is_some() {
-        ctx.note(format!(
-            "Signing in to {} in Chrome (profile {profile}); waiting for it to finish.",
-            org.name
-        ));
-    } else {
-        ctx.note(format!(
-            "Open this address in a browser and sign in to the patient portal of {}:",
-            org.name
-        ));
-        eprintln!("{}", pending.url());
-    }
-    let code = pending
-        .wait_for_code(Duration::from_secs(args.timeout * 60), |reason| {
+        };
+        if window.is_some() {
             ctx.note(format!(
-                "{reason}. Still waiting; press Ctrl-C to start again."
-            ))
-        })
-        .map_err(|e| or_again(e, &again))?;
-    // Chrome quits, writing the cookies it received to the profile's
-    // browser profile.
-    drop(window);
-    let oauth = OAuthClient::new(t.clone(), BIN, env!("CARGO_PKG_VERSION"));
-    let session = block_on(pending.exchange(&oauth, &client_auth(&client), &code, &org.id, now()))
-        .map_err(|e| or_again(e, &again))?;
-    if session.patient.as_deref().is_none_or(str::is_empty) {
-        return Err(CliError::Upstream(
-            "the practice's token answer named no patient (the launch/patient context); nothing was stored"
-                .into(),
-        ));
-    }
-    if !session.renewable() {
-        ctx.note(
-            "warning: the practice granted no refresh token, so this sign-in lasts only as long as its token; `auth status` shows when it ends",
-        );
-    }
-    // The grant first: it is the index `logout` removes vault entries by, so
-    // a session never exists without one. A grant whose session failed to
-    // store reads as signed out, and is removed if it is new.
-    let context = Context::from_session(
-        &session,
-        (!org.is_test()).then(|| org.name.clone()),
-        args.label.clone(),
-        rfc3339(now()),
-    );
-    let mut settings = ctx.settings(&ctx.config()?, &profile)?;
-    let existed = settings
-        .grants
-        .iter()
-        .any(|c| c.organization == context.organization && c.id == context.id);
-    settings.upsert(context.clone());
-    ctx.save_settings(&profile, &settings)?;
-    let sessions = ctx.sessions(&profile);
-    if let Err(e) = ctx.lock.store_signin(|| sessions.save(&session)) {
-        if !existed {
-            settings.remove(&context.organization, &context.id);
-            let _ = ctx.save_settings(&profile, &settings);
+                "Signing in to {} in Chrome (profile {profile}); waiting for it to finish.",
+                org.name
+            ));
+        } else {
+            ctx.note(format!(
+                "Open this address in a browser and sign in to the patient portal of {}:",
+                org.name
+            ));
+            eprintln!("{}", pending.url());
         }
-        return Err(e);
-    }
+        let code = pending
+            .wait_for_code(Duration::from_secs(args.timeout * 60), |reason| {
+                ctx.note(format!(
+                    "{reason}. Still waiting; press Ctrl-C to start again."
+                ))
+            })
+            .map_err(|e| or_again(e, &again))?;
+        // Chrome quits, writing the cookies it received to the profile's
+        // browser profile.
+        drop(window);
+        let oauth = OAuthClient::new(t.clone(), BIN, env!("CARGO_PKG_VERSION"));
+        let session =
+            block_on(pending.exchange(&oauth, &client_auth(&client), &code, &org.id, now()))
+                .map_err(|e| or_again(e, &again))?;
+        if session.patient.as_deref().is_none_or(str::is_empty) {
+            return Err(CliError::Upstream(
+                "the practice's token answer named no patient (the launch/patient context); nothing was stored"
+                    .into(),
+            ));
+        }
+        if !session.renewable() {
+            ctx.note(
+                "warning: the practice granted no refresh token, so this sign-in lasts only as long as its token; `auth status` shows when it ends",
+            );
+        }
+        let context = Context::from_session(
+            &session,
+            (!org.is_test()).then(|| org.name.clone()),
+            args.label.clone(),
+            rfc3339(now()),
+        );
+        Ok((session, context))
+    };
+    // The window's browser profile goes when the profile went meanwhile; nothing
+    // is stored then.
+    let load = || ctx.configured();
+    let (session, context) = if args.no_browser {
+        let signed_in = sign_in()?;
+        store_signin(&ctx.lock, load, &signing_in, |_| {
+            keep(ctx, &sessions, &signing_in, signed_in)
+        })?
+    } else {
+        browser_signin(
+            &ctx.lock,
+            load,
+            &signing_in,
+            sign_in,
+            |_, signed_in| keep(ctx, &sessions, &signing_in, signed_in),
+            &ctx.browser_profiles.forget,
+        )?
+    };
     let verified = verify(&t, &session, &context.id);
     if !verified {
         ctx.note(format!(
@@ -321,6 +402,36 @@ fn login(ctx: &Ctx, args: &LoginArgs) -> Result<(), CliError> {
         )
     });
     Ok(())
+}
+
+/// The grant into the config, then the session into the vault, with the lock
+/// held and the profile still configured. The grant goes first: it names the vault
+/// entry, so whatever is stored can be found and removed without the vault's key.
+/// When the session cannot be stored the profile lists what it listed before.
+fn keep(
+    ctx: &Ctx,
+    sessions: &ProfileSessions<'_>,
+    profile: &StoredProfile,
+    (session, context): (SmartSession, Context),
+) -> Result<(SmartSession, Context), CliError> {
+    let before = ctx.current(profile)?.map(|(_, s)| s).unwrap_or_default();
+    let before = before.find(&context).cloned();
+    ctx.update_settings(profile, |s| s.upsert(context.clone()))?;
+    let Err(failed) = sessions.save(&session).map_err(super::lost_key) else {
+        return Ok((session, context));
+    };
+    let back = ctx.update_settings(profile, |s| {
+        s.remove(&context.organization, &context.id);
+        if let Some(before) = before {
+            s.upsert(before);
+        }
+    });
+    Err(match back {
+        Ok(()) => failed,
+        Err(e) => failed.with_note(format_args!(
+            "the profile lists the patient all the same, since the config could not be put back: {e}"
+        )),
+    })
 }
 
 /// How long the pre-check waits for the practice's sign-in to answer
@@ -408,9 +519,9 @@ fn verify(t: &pk_cli_http::BlockingTransport, session: &SmartSession, patient: &
 /// cannot be read is its patient row's `error`, not the command's failure.
 pub fn status_of(ctx: &Ctx) -> Result<(AuthStatus, Value), CliError> {
     let config = ctx.config()?;
-    let profile = ctx.profile(&config)?;
-    let settings = ctx.settings(&config, &profile)?;
-    let sessions = ctx.sessions(&profile);
+    let (signed_in, settings) = ctx.profile()?;
+    let profile = signed_in.name().clone();
+    let sessions = ctx.sessions(&signed_in);
     let clients = crate::registration::client_statuses(&ctx.vault, &config)?;
     let any_client = clients.iter().any(|c| c.configured);
     let mut rows = Vec::new();
@@ -420,6 +531,9 @@ pub fn status_of(ctx: &Ctx) -> Result<(AuthStatus, Value), CliError> {
         let mut row = serde_json::to_value(c.patient_context()).unwrap_or_default();
         let session = match sessions.load(&c.account()) {
             Ok(session) => session,
+            // The keychain did not give the key, or it is lost: no sign-in
+            // reads, and none is signed out.
+            Err(e) if !super::of_one_entry(&e) => return Err(super::lost_key(e)),
             Err(e) => {
                 let e = super::sign_in_again(e, &profile, c);
                 row["error"] = e.message().into();
@@ -529,9 +643,8 @@ fn logout(ctx: &Ctx, args: &LogoutArgs) -> Result<(), CliError> {
 /// deleted; `signed_out`, the patients' labels; `shared_kept_for`, the
 /// other profiles whose sign-ins kept the shared items; `vault_cleared`.
 fn signed_out(ctx: &Ctx, args: &LogoutArgs) -> Result<Value, CliError> {
-    let config = ctx.config()?;
-    let profile = ctx.profile(&config)?;
-    let mut settings = ctx.settings(&config, &profile)?;
+    let (signed_in, settings) = ctx.profile()?;
+    let profile = signed_in.name().clone();
     let org = args
         .who
         .org
@@ -555,16 +668,28 @@ fn signed_out(ctx: &Ctx, args: &LogoutArgs) -> Result<Value, CliError> {
             "`{BIN} patients list --profile {profile}` shows who is, and where"
         )));
     }
-    let sessions = ctx.sessions(&profile);
-    let mut removed = Vec::new();
-    for c in &chosen {
-        let account = c.account();
-        if ctx.lock.forget(|| sessions.delete(&account))? {
-            removed.push(sessions.entry_name(&account)?);
+    // By name, which needs no vault key. A sign-in another modmed stores while
+    // this one waits for the lock is deleted with the rest, under it.
+    let sessions = ctx.sessions(&signed_in);
+    let deleted = std::cell::RefCell::new(Vec::new());
+    ctx.lock.forget(|| {
+        for c in &chosen {
+            let account = c.account();
+            let name = sessions.entry_name(&account)?;
+            if sessions.delete(&account)? && !deleted.borrow().contains(&name) {
+                deleted.borrow_mut().push(name);
+            }
         }
-        settings.remove(&c.organization, &c.id);
-    }
-    ctx.save_settings(&profile, &settings)?;
+        if ctx.current(&signed_in)?.is_none() {
+            return Ok(());
+        }
+        ctx.update_settings(&signed_in, |s| {
+            for c in &chosen {
+                s.remove(&c.organization, &c.id);
+            }
+        })
+    })?;
+    let mut removed = deleted.into_inner();
     let mut done = json!({
         "profile": profile.as_str(),
         "removed": [],
@@ -573,7 +698,7 @@ fn signed_out(ctx: &Ctx, args: &LogoutArgs) -> Result<Value, CliError> {
         "vault_cleared": false,
     });
     if args.forget {
-        let others = profiles_holding_sign_ins(ctx, &profile)?;
+        let others = profiles_holding_sign_ins(ctx, &signed_in)?;
         if others.is_empty() {
             for environment in Environment::ALL {
                 let entry = client_entry(environment);
@@ -598,22 +723,25 @@ fn signed_out(ctx: &Ctx, args: &LogoutArgs) -> Result<Value, CliError> {
 
 /// The other profiles that still hold a sign-in: a grant in the config, or
 /// an entry in the vault (a leading `_` is no profile's).
-fn profiles_holding_sign_ins(
-    ctx: &Ctx,
-    profile: &pk_cli_config::profile::ProfileName,
-) -> Result<Vec<String>, CliError> {
-    let config = ctx.config()?;
+fn profiles_holding_sign_ins(ctx: &Ctx, profile: &StoredProfile) -> Result<Vec<String>, CliError> {
+    let profiles = ctx.configured()?;
     let mut others = std::collections::BTreeSet::new();
-    for p in config.profiles.list().profiles {
-        let name = pk_cli_config::profile::ProfileName::parse(&p.name)?;
-        if &name != profile && !ctx.settings(&config, &name)?.grants.is_empty() {
-            others.insert(p.name);
+    for name in profiles.names() {
+        let settings: crate::config::ProfileSettings = profiles.settings(name)?;
+        if name != profile.name() && !settings.grants.is_empty() {
+            others.insert(name.to_string());
         }
     }
-    for entry in ctx.vault.names()? {
+    // An entry of no profile in this config is named by its storage name.
+    for entry in ctx.vault.names().map_err(super::lost_key)? {
         if let Some((owner, _)) = entry.split_once('/') {
-            if !owner.starts_with('_') && owner != profile.as_str() {
-                others.insert(owner.to_string());
+            if !owner.starts_with('_') && owner != profile.storage().as_str() {
+                let named = profiles.names().find(|n| {
+                    profiles
+                        .stored(n)
+                        .is_ok_and(|p| p.storage().as_str() == owner)
+                });
+                others.insert(named.map_or_else(|| owner.to_string(), |n| n.to_string()));
             }
         }
     }
@@ -640,13 +768,16 @@ pub(crate) mod tests {
         store.save(&config).unwrap();
         Ctx {
             common: Default::default(),
-            store,
+            store: Arc::new(store),
             profile: Some("adult1".into()),
             vault: Arc::new(Vault::new(MemoryKeys::new(), dir.join("vault"))),
             lock: RefreshLock::at(dir.join("refresh.lock")),
             cache: dir.join("cache"),
             window: Box::new(|_, _| Err(CliError::Other("no browser in unit tests".into()))),
-            forget_browser: Box::new(|_| Ok(false)),
+            browser_profiles: crate::commands::BrowserProfiles {
+                forget: Box::new(|_| Ok(false)),
+                kept: Box::new(|| Ok(Vec::new())),
+            },
             any_port: true,
         }
     }
@@ -912,17 +1043,13 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ctx = ctx(dir.path());
         ctx.profile = None;
-        // MODMED_PROFILE is read too; no test sets it.
         let err = status_of(&ctx).unwrap_err();
         assert_eq!(err.exit_code(), 2);
-        assert!(err.to_string().contains("configured: adult1"), "{err}");
+        assert!(err.to_string().contains("profiles: adult1"), "{err}");
         ctx.profile = Some("adult2".into());
         let err = status_of(&ctx).unwrap_err();
         assert_eq!(err.exit_code(), 2);
-        assert_eq!(
-            err.remedy(),
-            Some("add it with `modmed profiles add adult2`")
-        );
+        assert!(err.to_string().contains("adult2"), "{err}");
     }
 
     #[test]

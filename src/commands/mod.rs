@@ -17,12 +17,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use pk_cli_auth::refresh_lock::RefreshLock;
-use pk_cli_auth::vault::Vault;
-use pk_cli_config::profile::{self, ProfileName};
+use pk_cli_auth::vault::{QuietLoad, Vault, KEY_UNUSABLE};
+use pk_cli_config::profile::{ProfileName, Profiles, StorageName, StoredProfile};
 use pk_cli_config::ConfigStore;
-use pk_cli_core::{CliError, CommonArgs};
+use pk_cli_core::{CliError, CommonArgs, Reason};
 use pk_cli_http::BlockingTransport;
 use pk_cli_secrets::CredentialStore;
+use pk_med_records::{require_profile, EarlierSignIns};
 use pk_med_smart::ProfileSessions;
 
 use crate::cli::PatientArgs;
@@ -42,23 +43,27 @@ pub const REPO: &str = "own-your-health/modmed-cli";
 /// meet the real vault's key.
 pub const KEYCHAIN_SERVICE_ENV: &str = "MODMED_KEYCHAIN_SERVICE";
 
-/// The environment's fallback for `--profile`.
-pub const PROFILE_ENV: &str = "MODMED_PROFILE";
-
 /// Names the directory index's cache directory instead of
 /// `${XDG_CACHE_HOME:-~/.cache}/modmed` (tests).
 pub const CACHE_DIR_ENV: &str = "MODMED_CACHE_DIR";
 
 /// Opens the sign-in address in the profile's own browser; the window stays
 /// open while the returned value lives.
-pub type OpenWindow = Box<dyn Fn(&ProfileName, &str) -> Result<Box<dyn Any>, CliError>>;
+pub type OpenWindow = Box<dyn Fn(&StoredProfile, &str) -> Result<Box<dyn Any>, CliError>>;
 
-/// Removes a profile's kept browser profile; whether there was one.
-pub type ForgetBrowser = Box<dyn Fn(&ProfileName) -> Result<bool, CliError>>;
+/// Removes the browser profile kept under a storage name; whether there was one.
+pub type ForgetBrowser = Box<dyn Fn(&StorageName) -> Result<bool, CliError>>;
+
+/// The browser profiles sign-ins keep: the owner's, or a test's.
+pub struct BrowserProfiles {
+    pub forget: ForgetBrowser,
+    /// The storage names one is kept under.
+    pub kept: Box<dyn Fn() -> Result<Vec<StorageName>, CliError>>,
+}
 
 pub struct Ctx {
     pub common: CommonArgs,
-    pub store: ConfigStore,
+    pub store: Arc<ConfigStore>,
     /// `--profile`, before it is checked against the config.
     pub profile: Option<String>,
     pub vault: Arc<Vault>,
@@ -66,7 +71,7 @@ pub struct Ctx {
     /// Where the directory index is kept.
     pub cache: PathBuf,
     pub window: OpenWindow,
-    pub forget_browser: ForgetBrowser,
+    pub browser_profiles: BrowserProfiles,
     /// Listen on any loopback port, not the configured one (tests, whose
     /// mock server redirects wherever it is asked to).
     pub any_port: bool,
@@ -83,16 +88,22 @@ impl Ctx {
         profile: Option<String>,
     ) -> Result<Self, CliError> {
         let store = ConfigStore::new(BIN).with_override(config);
-        let vault = match keychain_override() {
+        let test_service = keychain_override();
+        let (vault, lock) = match &test_service {
             Some(service) => {
-                let dir = store
-                    .path()?
+                let path = store.path()?;
+                let dir = path
                     .parent()
-                    .map(|d| d.join(format!("vault.{service}")))
                     .ok_or_else(|| CliError::Other("the config path has no directory".into()))?;
-                Vault::new(CredentialStore::new(service), dir)
+                (
+                    Vault::new(
+                        CredentialStore::new(service.clone()),
+                        dir.join("vault").join(service),
+                    ),
+                    RefreshLock::at(dir.join("refresh.lock")),
+                )
             }
-            None => Vault::for_binary(BIN)?,
+            None => (Vault::for_binary(BIN)?, RefreshLock::for_binary(BIN)?),
         };
         let cache = match std::env::var_os(CACHE_DIR_ENV).filter(|v| !v.is_empty()) {
             Some(dir) => PathBuf::from(dir),
@@ -100,18 +111,29 @@ impl Ctx {
         };
         Ok(Ctx {
             common,
-            store,
+            store: Arc::new(store),
             profile,
             vault: Arc::new(vault),
-            lock: RefreshLock::for_binary(BIN)?,
+            lock,
             cache,
             window: Box::new(|profile, url| {
-                pk_med_smart::SignInWindow::open_at(BIN, profile, url, &[])
+                pk_med_smart::SignInWindow::open_at(BIN, profile.storage(), url, &[])
                     .map(|w| Box::new(w) as Box<dyn Any>)
             }),
-            forget_browser: Box::new(|profile| {
-                pk_cli_browser::forget_named_profile(BIN, profile.as_str()).map_err(CliError::from)
-            }),
+            // A test-service run never lists or removes a real browser profile.
+            browser_profiles: if test_service.is_some() {
+                BrowserProfiles {
+                    forget: Box::new(|_| Ok(false)),
+                    kept: Box::new(|| Ok(Vec::new())),
+                }
+            } else {
+                BrowserProfiles {
+                    forget: Box::new(|storage| {
+                        pk_cli_browser::forget_named_profile(BIN, storage).map_err(CliError::from)
+                    }),
+                    kept: Box::new(|| pk_cli_browser::named_profiles(BIN).map_err(CliError::from)),
+                }
+            },
             any_port: false,
         })
     }
@@ -128,13 +150,44 @@ impl Ctx {
     /// patient id, and `ConfigStore::save` (cli-common v0.33.1) writes it
     /// owner-only and whole, so a crash mid-write loses no profile.
     pub fn save_config(&self, config: &Config) -> Result<(), CliError> {
-        self.store.save(config)
+        self.store.update(|now: &mut Config| {
+            *now = config.clone();
+            Ok(())
+        })
     }
 
-    /// The profile this command runs as: `--profile`, else `MODMED_PROFILE`. It
-    /// must be configured; there is no default.
-    pub fn profile(&self, config: &Config) -> Result<ProfileName, CliError> {
-        profile::resolve(self.profile.as_deref(), PROFILE_ENV, &config.profiles, BIN)
+    /// Change the config as it is now and write it, as one step no other
+    /// modmed comes between.
+    pub fn update<T>(
+        &self,
+        change: impl FnOnce(&mut Config) -> Result<T, CliError>,
+    ) -> Result<T, CliError> {
+        self.store.update(change)
+    }
+
+    /// The profiles in the config as it is now.
+    pub fn configured(&self) -> Result<Profiles, CliError> {
+        Ok(self.config()?.profiles)
+    }
+
+    /// The profile this command runs as, and its settings: `--profile`, which
+    /// must be given and configured (exit 2), before any Keychain read or
+    /// request. There is no default.
+    pub fn profile(&self) -> Result<(StoredProfile, ProfileSettings), CliError> {
+        let profiles = self.configured()?;
+        let p = require_profile(
+            self.profile.as_deref(),
+            &profiles,
+            BIN,
+            EarlierSignIns::Never,
+        )?;
+        let settings = profiles.settings(p.name())?;
+        Ok((p, settings))
+    }
+
+    /// The profile now called `name`.
+    pub fn stored(&self, name: &ProfileName) -> Result<StoredProfile, CliError> {
+        self.configured()?.stored(name)
     }
 
     pub fn settings(
@@ -145,33 +198,65 @@ impl Ctx {
         config.profiles.settings(profile)
     }
 
-    /// Replace a profile's settings in the config file.
+    /// Replace the settings of the profile now called `name`.
     pub fn save_settings(
         &self,
         profile: &ProfileName,
         settings: &ProfileSettings,
     ) -> Result<(), CliError> {
-        let mut config = self.config()?;
-        config.profiles.set_settings(profile, settings)?;
-        self.save_config(&config)
+        self.update(|config| config.profiles.set_settings(profile, settings))
     }
 
-    pub fn sessions(&self, profile: &ProfileName) -> ProfileSessions<'_> {
-        ProfileSessions::new(&self.vault, profile.clone())
+    /// `p` as the config has it now, whatever it was renamed to, and its
+    /// settings; `None` once it was removed.
+    pub fn current(
+        &self,
+        p: &StoredProfile,
+    ) -> Result<Option<(ProfileName, ProfileSettings)>, CliError> {
+        let profiles = self.configured()?;
+        let Ok(name) = profiles.holder(p) else {
+            return Ok(None);
+        };
+        let settings = profiles.settings(&name)?;
+        Ok(Some((name, settings)))
+    }
+
+    /// Change `p`'s settings, whatever it was renamed to; an error once it was
+    /// removed.
+    pub fn update_settings(
+        &self,
+        p: &StoredProfile,
+        change: impl FnOnce(&mut ProfileSettings),
+    ) -> Result<(), CliError> {
+        self.update(|config| {
+            let name = config.profiles.holder(p)?;
+            let mut settings: ProfileSettings = config.profiles.settings(&name)?;
+            change(&mut settings);
+            config.profiles.set_settings(&name, &settings)
+        })
+    }
+
+    /// `p`'s sign-ins in the vault.
+    pub fn sessions(&self, p: &StoredProfile) -> ProfileSessions<'_> {
+        sessions(&self.vault, p, &self.store)
     }
 
     /// The profile's patient `who` names (the only one, when one is held).
     /// `--org` matches a grant's organization id or name, any case, so no
     /// directory download is needed to pick one.
-    pub fn signed_in(
-        &self,
-        config: &Config,
-        profile: &ProfileName,
-        who: &PatientArgs,
-    ) -> Result<Context, CliError> {
-        let settings = self.settings(config, profile)?;
+    /// The command's profile and the patient `who` names in it (the only one,
+    /// when one is held).
+    pub fn signed_in(&self, who: &PatientArgs) -> Result<(StoredProfile, Context), CliError> {
+        let (profile, settings) = self.profile()?;
         let org = who.org.as_deref().map(|q| grant_org(&settings.grants, q));
-        crate::session::pick(&settings.grants, who.patient.as_deref(), org, profile).cloned()
+        let context = crate::session::pick(
+            &settings.grants,
+            who.patient.as_deref(),
+            org,
+            profile.name(),
+        )?
+        .clone();
+        Ok((profile, context))
     }
 
     /// The directory index: the cached copy, downloaded first when there is
@@ -260,7 +345,7 @@ impl Ctx {
     /// A grant's sign-in, renewed when its token has lapsed.
     pub fn live(
         &self,
-        profile: &ProfileName,
+        profile: &StoredProfile,
         context: &Context,
     ) -> Result<Live<BlockingTransport>, CliError> {
         let client = self.client(context.environment())?;
@@ -268,11 +353,12 @@ impl Ctx {
             transport()?,
             self.vault.clone(),
             profile.clone(),
+            self.store.clone(),
             self.lock.clone(),
             client,
             context,
         )
-        .map_err(|e| sign_in_again(e, profile, context))
+        .map_err(|e| sign_in_again(e, profile.name(), context))
     }
 
     pub fn note(&self, msg: impl AsRef<str>) {
@@ -280,6 +366,48 @@ impl Ctx {
             eprintln!("{}", msg.as_ref());
         }
     }
+}
+
+/// `p`'s sign-ins in `vault`. Each write reads the profiles in the config
+/// again, so nothing is stored for one that was removed meanwhile.
+pub fn sessions<'v>(
+    vault: &'v Vault,
+    p: &StoredProfile,
+    config: &Arc<ConfigStore>,
+) -> ProfileSessions<'v> {
+    let config = config.clone();
+    ProfileSessions::new(vault, p.clone(), move || {
+        Ok(config.load::<Config>()?.profiles)
+    })
+}
+
+/// Delete what the vault still has under `gone`'s storage name, with the lock
+/// held. Only when the vault's key is at hand without a dialog; `false` when it
+/// is not, and nothing was looked for.
+pub fn sweep(vault: &Vault, gone: &StoredProfile) -> Result<bool, CliError> {
+    match vault.load_key_quietly() {
+        Ok(QuietLoad::Loaded) => vault.remove_owned(gone).map(|_| true),
+        Ok(QuietLoad::Empty | QuietLoad::EmptyLocked) => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+/// The error of a lost key, naming modmed's own way out.
+pub fn lost_key(e: CliError) -> CliError {
+    match e.reason() {
+        Some(KEY_UNUSABLE) => e.with_remedy(format!(
+            "`{BIN} auth reset` removes every sign-in, the client credentials and the key, for \
+             every --config; then store the client again and sign in again"
+        )),
+        _ => e,
+    }
+}
+
+/// Whether an error of one vault entry is that entry's alone: it is damaged, or a
+/// newer modmed wrote it. Any other is the keychain's, and no entry reads.
+pub fn of_one_entry(e: &CliError) -> bool {
+    e.reason() == Some(Reason::CredentialUnreadable)
+        || e.remedy() == Some(pk_med_smart::remedy::UPDATE)
 }
 
 fn keychain_override() -> Option<String> {
@@ -293,6 +421,16 @@ fn keychain_override() -> Option<String> {
 /// read is `auth logout` then `auth login`, and one a newer modmed wrote is
 /// `self-update`. Other errors keep their remedy.
 pub fn sign_in_again(e: CliError, profile: &ProfileName, context: &Context) -> CliError {
+    // A key the keychain did not give, a lost key, and another account's sign-in
+    // are not mended by a new sign-in.
+    if e.key_not_given()
+        || matches!(
+            e.reason(),
+            Some(KEY_UNUSABLE | Reason::AccountMismatch | Reason::KeychainUnreachable)
+        )
+    {
+        return lost_key(e);
+    }
     let org = context.organization.as_str();
     let label = context
         .label

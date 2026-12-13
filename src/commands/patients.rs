@@ -18,7 +18,8 @@ pub fn run(ctx: &Ctx, cmd: &PatientsCmd) -> Result<(), CliError> {
     }
     let rows = output::rows_of(&list, "items");
     if rows.is_empty() {
-        let profile = ctx.profile(&ctx.config()?)?;
+        let (signed_in, _) = ctx.profile()?;
+        let profile = signed_in.name();
         match org {
             Some(org) => println!("No patient is signed in at `{org}` in profile {profile}."),
             None => println!(
@@ -42,16 +43,16 @@ pub fn run(ctx: &Ctx, cmd: &PatientsCmd) -> Result<(), CliError> {
 /// false` and `refused: null`, since it is unknown, and its `remedy` as
 /// modmed's command.
 pub fn list(ctx: &Ctx, status: bool, org: Option<&str>) -> Result<Value, CliError> {
-    let config = ctx.config()?;
-    let profile = ctx.profile(&config)?;
-    let grants = ctx.settings(&config, &profile)?.grants;
+    let (signed_in, settings) = ctx.profile()?;
+    let profile = signed_in.name().clone();
+    let grants = settings.grants;
     let org = org.map(|q| super::grant_org(&grants, q).to_string());
     let contexts: Vec<_> = grants
         .iter()
         .filter(|c| org.as_deref().is_none_or(|o| c.organization == o))
         .cloned()
         .collect();
-    let sessions = ctx.sessions(&profile);
+    let sessions = ctx.sessions(&signed_in);
     let mut list = serde_json::to_value(patient_list(
         contexts.iter().map(|c| c.patient_context()).collect(),
     ))
@@ -75,6 +76,9 @@ pub fn list(ctx: &Ctx, status: bool, org: Option<&str>) -> Result<Value, CliErro
                         .is_some_and(|s| s.refused_at.is_some())
                         .into();
                 }
+                // The keychain did not give the key, or it is lost: no sign-in
+                // reads, and none is signed out.
+                Err(e) if !super::of_one_entry(&e) => return Err(super::lost_key(e)),
                 Err(e) => {
                     let e = super::sign_in_again(e, &profile, c);
                     row["usable"] = false.into();

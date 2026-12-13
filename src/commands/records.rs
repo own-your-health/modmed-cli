@@ -53,9 +53,8 @@ fn synthetic(context: &Context) -> bool {
 /// incomplete trailer.
 pub fn export(ctx: &Ctx, args: &ExportArgs) -> Result<Option<CliError>, CliError> {
     validate(args, ctx.json())?;
-    let config = ctx.config()?;
-    let profile = ctx.profile(&config)?;
-    let context = ctx.signed_in(&config, &profile, &args.who)?;
+    let (signed_in, context) = ctx.signed_in(&args.who)?;
+    let profile = signed_in.name().clone();
     // Refused before the Keychain is opened.
     if args.output.is_some() && !synthetic(&context) {
         // A label or a placeholder: the patient's FHIR id stays out of errors.
@@ -68,7 +67,7 @@ pub fn export(ctx: &Ctx, args: &ExportArgs) -> Result<Option<CliError>, CliError
             "take them on stdout with `{BIN} records export --profile {profile} --patient {who} --ndjson`, or let medrec run modmed and file them: `medrec --profile <FOLDER> import --from modmed --from-profile {profile} --patient {who}`"
         )));
     }
-    let live = ctx.live(&profile, &context)?;
+    let live = ctx.live(&signed_in, &context)?;
     let fhir_base = live.fhir_base();
     let t = transport()?;
     let source = live.clone();

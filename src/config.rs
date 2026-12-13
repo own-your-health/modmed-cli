@@ -63,6 +63,13 @@ impl ProfileSettings {
         self.grants
             .retain(|c| !(c.organization == organization && c.id == id));
     }
+
+    /// The grant of `context`'s organization and patient.
+    pub fn find(&self, context: &Context) -> Option<&Context> {
+        self.grants
+            .iter()
+            .find(|c| c.account() == context.account())
+    }
 }
 
 impl Config {

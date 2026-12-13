@@ -71,6 +71,10 @@ fn every_command_renders_help() {
         vec!["profiles", "list", "--help"],
         vec!["profiles", "add", "--help"],
         vec!["profiles", "remove", "--help"],
+        vec!["profiles", "rename", "--help"],
+        vec!["profiles", "leftovers", "--help"],
+        vec!["auth", "key", "--help"],
+        vec!["auth", "reset", "--help"],
         vec!["auth", "--help"],
         vec!["auth", "set-credential", "--help"],
         vec!["auth", "login", "--help"],
@@ -184,7 +188,7 @@ fn plant_vault_entry(home: &std::path::Path, entry: &str) {
         .chain_update(entry.as_bytes())
         .finalize();
     let name: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    let dir = home.join("config/modmed/vault.piekstra.modmed.hermetic-tests");
+    let dir = home.join("config/modmed/vault/piekstra.modmed.hermetic-tests");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(format!("{name}.pkv")), "not a sealed entry").unwrap();
 }
@@ -445,7 +449,7 @@ fn a_login_command_needs_a_configured_profile_and_never_picks_one() {
     let v = stdout_json(modmed(&home).args(["profiles", "add", "adult1", "--json"]));
     assert_eq!(
         v,
-        json!({"schema": "profile-add/v1", "profile": "adult1", "added": true})
+        json!({"schema": "profile-change/v1", "action": "added", "name": "adult1"})
     );
     // One configured is still not picked for the caller.
     for args in [
@@ -461,7 +465,7 @@ fn a_login_command_needs_a_configured_profile_and_never_picks_one() {
             .args(&args)
             .assert()
             .code(2)
-            .stderr(predicate::str::contains("configured: adult1"));
+            .stderr(predicate::str::contains("profiles: adult1"));
     }
     modmed(&home)
         .args(["auth", "status", "--profile", "adult2"])
@@ -522,10 +526,14 @@ fn nothing_stored_reads_as_such_without_the_keychain() {
         ])
     );
     assert_eq!(v["patients"], json!([]));
-    // MODMED_PROFILE stands in for --profile.
+    // MODMED_PROFILE is not read.
     modmed(&home)
         .env("MODMED_PROFILE", "adult1")
         .args(["auth", "status"])
+        .assert()
+        .code(2);
+    modmed(&home)
+        .args(["auth", "status", "--profile", "adult1"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -576,16 +584,15 @@ fn nothing_stored_reads_as_such_without_the_keychain() {
         .args(["profiles", "remove", "adult1", "--json"])
         .assert()
         .code(6);
-    let v = stdout_json(modmed(&home).args(["profiles", "remove", "adult1", "--force", "--json"]));
-    assert_eq!(v["schema"], "profile-remove/v1");
-    assert_eq!(v["profile"], "adult1");
-    assert_eq!(v["sign_ins_removed"], 0);
-    assert!(v["browser_profile_removed"].is_boolean());
-    let v = stdout_json(modmed(&home).args(["profiles", "list", "--json"]));
-    assert_eq!(v["profiles"], json!([]));
+    // What a removal deletes is tested in process: HOME is a scratch folder here,
+    // where macOS has no keychain.
+    modmed(&home)
+        .args(["profiles", "remove", "adult9", "--force"])
+        .assert()
+        .code(2);
     // Nothing was ever stored, so modmed made no vault.
     assert!(!home
-        .join("config/modmed/vault.piekstra.modmed.hermetic-tests")
+        .join("config/modmed/vault/piekstra.modmed.hermetic-tests")
         .exists());
 }
 

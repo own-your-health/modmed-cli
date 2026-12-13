@@ -48,9 +48,12 @@ Medical records are the most sensitive data a household has.
 
 - Profiles: one per patient portal account (`adult1`), in the config only.
   Every command that uses a sign-in (`auth login|status|logout`,
-  `patients`, `records`, `documents`, `api`) needs `--profile <NAME>` or
-  `MODMED_PROFILE`; there is no default, and a lone profile is never picked
-  (exit 2, listing them). `orgs`, `profiles`, `config`, `registration`,
+  `patients`, `records`, `documents`, `api`) needs `--profile <NAME>`, checked
+  with `pk_med_records::require_profile` (`Ctx::profile`) before the vault or
+  the network; there is no default, nothing else names one, and a lone profile
+  is never picked (exit 2, listing them). `main` refuses the flag for the
+  others (`Command::without_profile`); `tests/profile_required.rs` has every
+  command, so add a new one there. `orgs`, `profiles`, `config`, `registration`,
   `auth set-credential`, `self-update`, `completions` and `info` take none,
   and refuse one (exit 2).
 - Every secret is in modmed's vault (cli-common `pk_cli_auth::vault`):
@@ -64,8 +67,18 @@ Medical records are the most sensitive data a household has.
   "may not be embedded in open source projects": never printed, logged,
   committed or put in argv.
 - A patient's sign-in is pk-med-smart's session, the vault entry
-  `<profile>/<org>/<FHIR patient id>`. Errors never name it. Renewal runs
-  under the family's refresh lock.
+  `<storage name>/<org>/<FHIR patient id>`, which a rename leaves alone.
+  Errors never name it. Renewal runs under the family's refresh lock and is
+  held to the session the run has. A run ends at its first failed renewal
+  (`FhirClient` keeps it; `export::skippable` and `documents::fetch` ask before
+  a skip) and at its next request once its sign-in was removed.
+- Every write and removal of a sign-in holds the refresh lock and checks there
+  that the profile is still configured. The patient goes into the config before
+  its session goes into the vault. A patient listed with no stored sign-in
+  (`credential_in_keychain` false) is what a sign-in cut off between the two, or
+  an `auth reset`, leaves: `auth login` mends it. `auth status` and `patients
+  list --status` tell a damaged sign-in, which is its row's error, from a
+  keychain that did not give the key, which is the command's.
 - The sign-in opens Chrome in the profile's own browser profile
   (`SignInWindow`), so one portal account's cookies never sign in another;
   `profiles remove` deletes it. The patient signs in and approves; modmed

@@ -78,10 +78,9 @@ struct Open<T: Transport> {
 }
 
 fn open(ctx: &Ctx, who: &PatientArgs) -> Result<Open<pk_cli_http::BlockingTransport>, CliError> {
-    let config = ctx.config()?;
-    let profile = ctx.profile(&config)?;
-    let context = ctx.signed_in(&config, &profile, who)?;
-    let live = ctx.live(&profile, &context)?;
+    let (signed_in, context) = ctx.signed_in(who)?;
+    let profile = signed_in.name().clone();
+    let live = ctx.live(&signed_in, &context)?;
     let t = transport()?;
     let source = live.clone();
     let (p, c) = (profile.clone(), context.clone());
@@ -317,6 +316,11 @@ fn fetch<T: Transport>(
         Bytes::Inline(data) => (data.clone(), d.content_type.clone()),
         Bytes::Binary(id) => {
             let b = block_on(fhir.binary(&format!("Binary/{id}"))).map_err(|e| {
+                // A token that could not be renewed ends the batch, whatever the reason.
+                let e = match fhir.skippable(e) {
+                    Ok(e) => e,
+                    Err(ended) => return Err(ended),
+                };
                 if (e.exit_code() == 3 && e.reason() != Some(Reason::Forbidden))
                     || e.reason() == Some(pk_med_fhir::UNREACHABLE)
                 {
