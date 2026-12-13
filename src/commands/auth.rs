@@ -31,19 +31,18 @@ pub fn run(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
         AuthCmd::Login(args) => login(ctx, args),
         AuthCmd::Status => status(ctx),
         AuthCmd::Logout(args) => logout(ctx, args),
-        AuthCmd::Key(args) => key(ctx, args),
+        // `main` runs it: its exit code is its report's.
+        AuthCmd::Key(_) => unreachable!("main runs auth key"),
         AuthCmd::Reset { force } => reset(ctx, *force),
     }
 }
 
 /// `auth key`: a lost key names `auth reset`, as every other read of the vault
-/// does.
-fn key(ctx: &Ctx, args: &pk_cli_auth::key::KeyArgs) -> Result<(), CliError> {
+/// does. Its report is printed here, and its exit code returned for `main` to
+/// end with: an error returned as well would print a second document.
+pub fn key(ctx: &Ctx, args: &pk_cli_auth::key::KeyArgs) -> Result<i32, CliError> {
     let check = ctx.vault.check_key(args)?.map_failure(super::lost_key);
-    match check.emit(ctx.json()) {
-        0 => Ok(()),
-        code => std::process::exit(code),
-    }
+    Ok(check.emit(ctx.json()))
 }
 
 /// What `auth reset` asks: every --config shares the vault.

@@ -25,6 +25,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
     match &cli.command {
         Command::Orgs(cmd) => commands::orgs::run(&ctx, cmd),
         Command::Profiles(cmd) => commands::profiles::run(&ctx, cmd),
+        Command::Auth(modmed::cli::AuthCmd::Key(args)) => match commands::auth::key(&ctx, args)? {
+            0 => Ok(()),
+            code => std::process::exit(code),
+        },
         Command::Auth(cmd) => commands::auth::run(&ctx, cmd),
         Command::Patients(cmd) => commands::patients::run(&ctx, cmd),
         Command::Records(cmd) => commands::records::run(&ctx, cmd),

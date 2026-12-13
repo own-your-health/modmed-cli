@@ -8,9 +8,6 @@ use pk_cli_core::CommonArgs;
 use pk_cli_secrets::SecretSourceArgs;
 use pk_cli_selfupdate::SelfUpdateArgs;
 
-/// Pull your own health records from a ModMed practice (EMA, gGastro and
-/// ModMed's other EHRs) through ModMed's Certified FHIR API. Unofficial;
-/// not affiliated with or endorsed by ModMed (Modernizing Medicine, Inc.).
 /// What `--profile`'s help says.
 pub struct Help;
 
@@ -22,6 +19,9 @@ impl FlagHelp for Help {
     const SIGN_IN: &'static str = "auth login --profile <NAME> --org <ORG> --label <WHO>";
 }
 
+/// Pull your own health records from a ModMed practice (EMA, gGastro and
+/// ModMed's other EHRs) through ModMed's Certified FHIR API. Unofficial;
+/// not affiliated with or endorsed by ModMed (Modernizing Medicine, Inc.).
 #[derive(Parser, Debug)]
 #[command(name = "modmed", version, long_version = pk_cli_core::version!(), about, long_about = None)]
 pub struct Cli {
