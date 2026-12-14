@@ -132,7 +132,7 @@ fails. Every sign-in error ends with the `modmed` command that fixes it.
 | `modmed auth status --profile <NAME>` | what is stored (`auth-status/v1`), per environment and patient |
 | `modmed auth logout --profile <NAME> [--patient <WHO>] [--org <ORG>] [--forget]` | remove sign-ins; `--forget`, once no other profile holds one, also the client credentials and the vault's key |
 | `modmed auth key [--no-dialog] [--wait <SECONDS>]` | asks the keychain for the vault's key and says what it did (`auth-key/v1`); run it first after an install, at the screen |
-| `modmed auth reset [--force]` | removes every sign-in, the client credentials and the vault's key, for every `--config`; asks first (`auth-reset/v1`, with a `remedy` naming the sign-ins to make again) |
+| `modmed auth reset [--force]` | removes every sign-in, the client credentials and the vault's key, for every `--config`; asks first (`auth-reset/v1`, the family's: `entries_removed`, and `sessions_removed`, the same count, deprecated: it goes at the next minor version; `ended_at_provider: false`, since no practice is told; its `remedy` names `modmed auth set-credential` and then `modmed auth login --profile <NAME> --org <ORG>` for each profile of this config that listed patients, or one whose settings do not read; when the config does not read, it says who signs in again is not known, and why) |
 | `modmed patients list --profile <NAME> [--status] [--org <ORG>]` | the profile's patients (`patient-list/v1`) |
 | `modmed records export --profile <NAME> --ndjson\|-o <DIR> [--since <DATE>]` | the patient's records as `records-stream/v1`; `-o` for test servers only |
 | `modmed documents list\|download --profile <NAME>` | the patient's documents (`documents/v1`) |
@@ -147,17 +147,24 @@ is already the NDJSON stream.
 | Exit code | When |
 |---|---|
 | 0 | ok |
-| 1 | other errors. From the keychain, for every command but `auth key`: the vault's key is lost (`modmed auth reset`), or it was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
+| 1 | other errors. From the keychain, for every command but `auth key`: the vault's key is lost (`modmed auth reset`), or it was not given at a terminal: its dialog was denied there, or the keychain is locked; nothing is lost, so run the command again and allow it. While the dialog is open the command waits |
 | 2 | usage, or no client stored (`no_client`) |
-| 3 | no sign-in is stored, the practice ended or refused it, it was removed while the command ran, or what is stored does not read. `error.remedy` has the command. Also `auth key` when it was not given the vault's key: a denied dialog, `--no-dialog` when one is needed, or `--wait` ran out (`error.reason` is `key_not_read`; nothing is lost) |
+| 3 | no sign-in is stored, the practice ended or refused it, it was removed while the command ran, or what is stored does not read. `error.remedy` has the command. Also the vault's key not given with nobody to answer: a read without a terminal that waited 60 seconds for its dialog (`MODMED_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none; do not run it again at once, since each run raises another dialog: answer it, or run `modmed auth key` at the screen), `profiles leftovers` with `--no-dialog` or `--wait`, and `auth key` whenever it did not get the key (a denied dialog, `--no-dialog` when one is needed, `--wait` ran out) |
 | 4 | not found |
 | 5 | the practice or the network failed, partway through an export or `documents download --all` too; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another modmed held the lock on the stored sign-ins for too long |
 | 6 | a command that asks first (`auth reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without `--force` |
 
-A key that was not given is exit 1 from every command but `auth key`, and exit 3
-from `auth key` (cli-common's `auth key` contract, DESIGN.md §1.4). A script that
-must tell "allow the keychain's dialog" from "sign in again" reads `error.reason`:
-`key_not_read` is the dialog, whatever the exit code.
+A key that was not given has `error.reason` `key_not_read`, whatever the exit
+code: exit 1 at a terminal, exit 3 without one past its wait, and exit 3 from
+`auth key` always (cli-common's `auth key` contract, DESIGN.md §1.4). A script
+that must tell "allow the keychain's dialog" from "sign in again" reads
+`error.reason`.
+
+`records export --ndjson` that fails before its stream begins, without
+`--json`, prints the error line, then its `--json` error document as the last
+line of stderr, so medrec reads why; stdout stays empty. `--ndjson` with
+`--json` is refused (exit 2), with its document on stdout as `--json` asks,
+since no stream begins.
 
 With `--json`, an error's `reason` names a cause a caller may answer
 differently. The ones modmed sets itself:
@@ -190,6 +197,28 @@ config has, and `--remove <STORAGE_NAME>` deletes one after asking.
 `medrec refresh` finds a source's login by the profile's name. After a rename,
 bind the source again: `medrec --profile <FOLDER> refresh add --source <ID>
 --provider-profile <NEW NAME>`.
+
+### Upgrading to v0.5.0
+
+To v0.5.0 (cli-common v0.57.0, medical-common v0.6.21), nothing to do for
+sign-ins or the client credentials. Scripts change where they relied on one of
+these:
+
+- `auth-reset/v1` counts what went as `entries_removed`, with
+  `ended_at_provider: false`. `sessions_removed`, the same count, is still there
+  and deprecated: it goes at the next minor version. When the config does not
+  read, its `remedy` says that who signs in again is not known, and why.
+- A command that nobody watches no longer waits for ever for the keychain:
+  without a terminal it ends after 60 seconds with exit 3 (`key_not_read`).
+  `MODMED_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none. At a
+  terminal nothing changes.
+- A missing, unknown or malformed `--profile` has a reason in the JSON error:
+  `profile_required`, `profile_unknown`, `profile_invalid`. Exit 2, as before.
+- `records export --ndjson` without `--json` that fails before its stream begins
+  ends stderr with its error document.
+
+Going back to v0.4.0 needs nothing: the config and the vault are as v0.4.0 left
+them.
 
 ### Upgrading to v0.4.0
 

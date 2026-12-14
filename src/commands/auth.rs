@@ -25,22 +25,24 @@ use crate::orgs::Org;
 use crate::registration::{DASHBOARD, REDIRECT_PAGE};
 use crate::session::{client_auth, now, Context};
 
-pub fn run(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
-    match cmd {
+/// The command; `Ok` with the exit code to end with: a report's own (`auth
+/// key`), else 0.
+pub fn run(ctx: &Ctx, cmd: &AuthCmd) -> Result<i32, CliError> {
+    let done = match cmd {
+        AuthCmd::Key(args) => return key(ctx, args),
         AuthCmd::SetCredential(args) => set_credential(ctx, args),
         AuthCmd::Login(args) => login(ctx, args),
         AuthCmd::Status => status(ctx),
         AuthCmd::Logout(args) => logout(ctx, args),
-        // `main` runs it: its exit code is its report's.
-        AuthCmd::Key(_) => unreachable!("main runs auth key"),
         AuthCmd::Reset { force } => reset(ctx, *force),
-    }
+    };
+    done.map(|()| 0)
 }
 
 /// `auth key`: a lost key names `auth reset`, as every other read of the vault
 /// does. Its report is printed here, and its exit code returned for `main` to
 /// end with: an error returned as well would print a second document.
-pub fn key(ctx: &Ctx, args: &pk_cli_auth::key::KeyArgs) -> Result<i32, CliError> {
+fn key(ctx: &Ctx, args: &pk_cli_auth::key::KeyArgs) -> Result<i32, CliError> {
     let check = ctx.vault.check_key(args)?.map_failure(super::lost_key);
     Ok(check.emit(ctx.json()))
 }
@@ -64,38 +66,78 @@ fn reset(ctx: &Ctx, force: bool) -> Result<(), CliError> {
     if !force {
         pk_cli_core::confirm::confirm(force, &reset_question())?;
     }
+    let v = reset_done(ctx)?;
+    output::emit(ctx.json(), "auth-reset", v, |v| {
+        println!("{}", reset_text(v))
+    });
+    Ok(())
+}
+
+/// The reset itself, once asked, and its `auth-reset/v1` document.
+pub fn reset_done(ctx: &Ctx) -> Result<Value, CliError> {
     let removed = ctx.lock.forget(|| ctx.vault.clear())?;
     // The profiles of this config that listed patients: each signs in again,
-    // after the client is stored again.
-    let again: Vec<String> = match ctx.configured() {
-        Ok(profiles) => profiles
+    // after the client is stored again. One whose settings do not read may
+    // have listed patients: it is named too.
+    let again: Result<Vec<String>, CliError> = ctx.configured().map(|profiles| {
+        profiles
             .names()
             .filter(|n| {
                 profiles
                     .settings::<crate::config::ProfileSettings>(n)
-                    .is_ok_and(|s| !s.grants.is_empty())
+                    .map_or(true, |s| !s.grants.is_empty())
             })
             .map(|n| format!("`{BIN} auth login --profile {n} --org <ORG>`"))
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    let mut v = json!({ "sessions_removed": removed });
-    v["remedy"] = if again.is_empty() {
-        format!("store the client again: `{BIN} auth set-credential`").into()
-    } else {
-        format!(
+            .collect()
+    });
+    // The family's `auth-reset/v1` (cli-common DESIGN §2.5): `entries_removed`.
+    // `sessions_removed` is v0.4's name for the count, deprecated, and goes at
+    // the next minor.
+    let mut v = json!({
+        "entries_removed": removed,
+        "sessions_removed": removed,
+        "ended_at_provider": false,
+    });
+    v["remedy"] = match again {
+        Ok(again) if again.is_empty() => {
+            format!("store the client again: `{BIN} auth set-credential`").into()
+        }
+        Ok(again) => format!(
             "store the client again with `{BIN} auth set-credential`, then sign in again: {}",
             again.join(", ")
         )
-        .into()
+        .into(),
+        // Who signed in is not known: the remedy says so, and why.
+        Err(e) => format!(
+            "store the client again with `{BIN} auth set-credential`, then sign in again with \
+             `{BIN} auth login --profile <NAME> --org <ORG>` for each profile that listed \
+             patients; which ones is not known, since this config did not read: {e}"
+        )
+        .into(),
     };
-    output::emit(ctx.json(), "auth-reset", v, |v| {
-        println!("Removed {removed} stored secret(s) and the vault's key.");
-        if let Some(r) = v["remedy"].as_str() {
-            println!("{}{}", r[..1].to_uppercase(), &r[1..]);
-        }
-    });
-    Ok(())
+    Ok(v)
+}
+
+/// What `auth reset` prints without `--json`: the count, then the remedy.
+pub fn reset_text(v: &Value) -> String {
+    let mut text = format!(
+        "Removed {} stored secret(s) and the vault's key.",
+        v["entries_removed"]
+    );
+    if let Some(r) = v["remedy"].as_str() {
+        text.push('\n');
+        text.push_str(&capitalised(r));
+    }
+    text
+}
+
+/// `s` with its first letter upper case, whatever its width in bytes.
+pub fn capitalised(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 fn set_credential(ctx: &Ctx, args: &SetCredentialArgs) -> Result<(), CliError> {

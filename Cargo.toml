@@ -1,7 +1,7 @@
 [package]
 name = "modmed-cli"
 description = "Pull your own health records from a ModMed practice through ModMed's Certified (ONC) FHIR API. Unofficial; not affiliated with or endorsed by ModMed (Modernizing Medicine, Inc.)."
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 # pk-cli-auth's refresh lock (File::lock) needs 1.89.
 rust-version = "1.89"
@@ -23,20 +23,20 @@ path = "src/main.rs"
 [dependencies]
 # Every pk-cli-* on the cli-common tag medical-common pins (its DESIGN.md §3):
 # two tags in one build are two copies of every pk-cli-core type.
-pk-cli-core = { git = "https://github.com/piekstra/cli-common", tag = "v0.56.0", features = ["reqwest"] }
-pk-cli-secrets = { git = "https://github.com/piekstra/cli-common", tag = "v0.56.0" }
-pk-cli-auth = { git = "https://github.com/piekstra/cli-common", tag = "v0.56.0" }
-pk-cli-config = { git = "https://github.com/piekstra/cli-common", tag = "v0.56.0" }
-pk-cli-http = { git = "https://github.com/piekstra/cli-common", tag = "v0.56.0" }
-pk-cli-selfupdate = { git = "https://github.com/piekstra/cli-common", tag = "v0.56.0" }
+pk-cli-core = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0", features = ["reqwest"] }
+pk-cli-secrets = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-auth = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-config = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-http = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-cli-selfupdate = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
 # A profile's kept Chrome profile, removed with the profile.
-pk-cli-browser = { git = "https://github.com/piekstra/cli-common", tag = "v0.56.0" }
+pk-cli-browser = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
 # documents/v1: the DTOs, `verify_download`, safe file names.
-pk-cli-documents = { git = "https://github.com/piekstra/cli-common", tag = "v0.56.0" }
-pk-med-records = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.19" }
-pk-med-fhir = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.19" }
+pk-cli-documents = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0" }
+pk-med-records = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.21" }
+pk-med-fhir = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.21" }
 # `browser`: the sign-in window in the profile's own Chrome profile.
-pk-med-smart = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.19", features = ["browser"] }
+pk-med-smart = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.21", features = ["browser"] }
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 serde = { version = "1", features = ["derive"] }
@@ -51,9 +51,9 @@ base64 = "0.22"
 sha2 = "0.11"
 
 [dev-dependencies]
-pk-cli-browser = { git = "https://github.com/piekstra/cli-common", tag = "v0.56.0", features = ["test-util"] }
-pk-med-fhir = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.19", features = ["test-util"] }
-pk-med-records = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.19", features = ["test-util"] }
+pk-cli-browser = { git = "https://github.com/piekstra/cli-common", tag = "v0.57.0", features = ["test-util"] }
+pk-med-fhir = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.21", features = ["test-util"] }
+pk-med-records = { git = "https://github.com/own-your-health/medical-common", tag = "v0.6.21", features = ["test-util"] }
 assert_cmd = "2"
 predicates = "3"
 tempfile = "3"

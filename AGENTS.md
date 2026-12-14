@@ -87,8 +87,9 @@ Medical records are the most sensitive data a household has.
   `MODMED_KEYCHAIN_SERVICE` names an empty service, `MODMED_CACHE_DIR` a
   scratch cache, and the surface tests' config points the directory at a
   closed port or a local stand-in.
-- If a `modmed` call hangs, it waits on a Keychain approval. Stop calling it
-  and tell the owner; a retry only raises another dialog.
+- If a `modmed` call hangs, it waits on a Keychain approval; without a terminal
+  it ends after 60 seconds with exit 3 (`key_not_read`). Stop calling it and
+  tell the owner; a retry only raises another dialog.
 
 ## Conventions
 
