@@ -1246,3 +1246,83 @@ fn a_download_that_cannot_renew_its_token_stops() {
         .count();
     assert_eq!(binaries, 1, "only the file that got the 401");
 }
+
+/// `auth reset` takes the client and every sign-in, and its document is the
+/// family's `auth-reset/v1`: `entries_removed`, with `sessions_removed` kept
+/// for this version (deprecated), and the commands that store and sign in
+/// again.
+#[test]
+fn a_reset_takes_every_entry_and_names_who_signs_in_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start();
+    let ctx = ctx(dir.path(), &mock);
+    login(&ctx, "adult1");
+    let stored = ctx.vault.names().unwrap().len();
+    assert_eq!(stored, 2, "the client and the sign-in");
+    let v = commands::auth::reset_done(&ctx).unwrap();
+    assert_eq!(v["entries_removed"], stored, "{v}");
+    assert_eq!(v["sessions_removed"], v["entries_removed"], "{v}");
+    assert_eq!(v["ended_at_provider"], false, "{v}");
+    assert_eq!(
+        v["remedy"],
+        "store the client again with `modmed auth set-credential`, then sign in again: \
+         `modmed auth login --profile adult1 --org <ORG>`",
+        "{v}"
+    );
+    assert!(ctx.vault.names().unwrap().is_empty());
+    assert_eq!(
+        commands::auth::reset_text(&v),
+        "Removed 2 stored secret(s) and the vault's key.\nStore the client again with `modmed \
+         auth set-credential`, then sign in again: `modmed auth login --profile adult1 --org \
+         <ORG>`"
+    );
+}
+
+/// A config that does not read: the reset's remedy says who signs in again is
+/// not known, and why. A profile whose settings do not read is named, since it
+/// may have listed patients.
+#[test]
+fn a_reset_names_whom_it_cannot_tell_from_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start();
+    let ctx = ctx(dir.path(), &mock);
+    let config = dir.path().join("config.json");
+    let mut c: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    c["profiles"]["adult1"]["grants"] = "not a list".into();
+    std::fs::write(&config, c.to_string()).unwrap();
+    let v = commands::auth::reset_done(&ctx).unwrap();
+    let remedy = v["remedy"].as_str().unwrap();
+    assert!(
+        remedy.ends_with("then sign in again: `modmed auth login --profile adult1 --org <ORG>`"),
+        "{remedy}"
+    );
+
+    std::fs::write(&config, "{broken").unwrap();
+    let v = commands::auth::reset_done(&ctx).unwrap();
+    let remedy = v["remedy"].as_str().unwrap();
+    assert!(remedy.contains("which ones is not known"), "{remedy}");
+}
+
+/// `auth key` reports a lost vault key and returns its exit code through
+/// `run`, for `main` to end with: 1, as the README says.
+#[test]
+fn auth_key_returns_a_lost_keys_code_through_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockServer::start();
+    let mut ctx = ctx(dir.path(), &mock);
+    // The vault's files stay; its key is gone.
+    ctx.vault = Arc::new(Vault::new(MemoryKeys::new(), dir.path().join("vault")));
+    let key = AuthCmd::Key(pk_cli_auth::key::KeyArgs {
+        no_dialog: true,
+        wait: None,
+    });
+    assert_eq!(commands::auth::run(&ctx, &key).unwrap(), 1);
+}
+
+#[test]
+fn capitalised_takes_the_first_letter_whatever_its_width() {
+    assert_eq!(commands::auth::capitalised("store"), "Store");
+    assert_eq!(commands::auth::capitalised("été"), "Été");
+    assert_eq!(commands::auth::capitalised(""), "");
+}
