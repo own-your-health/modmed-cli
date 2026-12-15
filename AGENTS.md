@@ -59,7 +59,7 @@ Medical records are the most sensitive data a household has.
 - Every secret is in modmed's vault (cli-common `pk_cli_auth::vault`):
   encrypted files in `~/.config/modmed/vault/` under one Keychain item, the
   key `vault-key` in service `piekstra.modmed`. A newly built modmed asks
-  macOS once. Install and upgrade modmed only when the owner is present.
+  macOS once. After an install or upgrade, run `modmed auth key` once and answer its dialog with Always Allow.
 - ModMed registers the app as a confidential client. Its client id and
   secret are the vault entry `_client/production`, stored by `modmed auth
   set-credential`; `_client/test` (`--test`) is the mock's, so ModMed's
